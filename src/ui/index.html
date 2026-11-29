@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agent-board — Swarm Workflow &amp; Worktree Radar</title>
+  <link rel="stylesheet" href="/ui/styles/base.css">
+  <link rel="stylesheet" href="/ui/styles/header.css">
+  <link rel="stylesheet" href="/ui/styles/layout.css">
+  <link rel="stylesheet" href="/ui/styles/workflow.css">
+  <link rel="stylesheet" href="/ui/styles/workspace-files.css">
+  <link rel="stylesheet" href="/ui/styles/timeline.css">
+  <link rel="stylesheet" href="/ui/styles/agents.css">
+  <link rel="stylesheet" href="/ui/styles/git.css">
+  <link rel="stylesheet" href="/ui/styles/overlays.css">
+  <link rel="stylesheet" href="/ui/styles/responsive.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4" opacity="0.45"/>
+              <circle cx="8" cy="8" r="2.2" fill="currentColor"/>
+              <path d="M8 2v2.5M8 11.5V14M2 8h2.5M11.5 8H14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span>agent-board</span>
+        </div>
+
+        <span class="divider-v" aria-hidden="true"></span>
+
+        <div id="conn-pill" class="conn-pill" data-state="connecting" title="Server-Sent Events stream (/api/events)">
+          <span class="conn-lamp" aria-hidden="true"></span>
+          <span id="conn-label" class="conn-label">Connecting</span>
+        </div>
+
+        <div class="sync-meta mono tabular">
+          <span id="sync-time" title="Last snapshot sync time">--:--:--</span>
+          <span id="sync-age" data-rel-time="0"></span>
+          <span id="snapshot-hash" class="hash-chip" title="Snapshot content hash">--------</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div id="repo-pill" class="repo-pill mono" title="Target repository path">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6a1.5 1.5 0 0 1 1.15.54l.6.72a1 1 0 0 0 .77.36h3.88A1.5 1.5 0 0 1 14 6.12v5.38A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z" stroke="currentColor" stroke-width="1.3"/>
+          </svg>
+          <span id="repo-path" class="repo-path-text" data-i18n="loadingRepo">Loading repository…</span>
+          <span id="repo-auto-badge" class="repo-auto-badge" data-i18n="autoBadge" hidden>Auto</span>
+        </div>
+
+        <div id="kpi-group" class="kpi-group tabular">
+          <span class="kpi-pill" id="kpi-working-pill">
+            <span class="kpi-dot working"></span>
+            <span class="kpi-val mono" id="kpi-working">0</span>
+            <span data-i18n="kpiWorking">working</span>
+          </span>
+          <span class="kpi-pill" id="kpi-waiting-pill">
+            <span class="kpi-dot waiting"></span>
+            <span class="kpi-val mono" id="kpi-waiting">0</span>
+            <span data-i18n="kpiWaiting">waiting</span>
+          </span>
+          <span class="kpi-pill" id="kpi-dirty-pill">
+            <span class="kpi-dot dirty"></span>
+            <span class="kpi-val mono" id="kpi-dirty">0/0</span>
+            <span data-i18n="kpiDirty">dirty wt</span>
+          </span>
+          <span class="kpi-pill" id="kpi-conflicts-pill">
+            <span class="kpi-dot conflicts"></span>
+            <span class="kpi-val mono" id="kpi-conflicts">0</span>
+            <span data-i18n="kpiConflicts">conflicts</span>
+          </span>
+        </div>
+
+        <button id="collector-warn-btn" type="button" class="collector-warn-btn" hidden>
+          <span aria-hidden="true">!</span>
+          <span id="collector-warn-label">Collector Warning</span>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="zh" aria-pressed="false">中文</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+        </div>
+
+        <button
+          id="guide-btn"
+          type="button"
+          class="guide-btn"
+          aria-haspopup="dialog"
+          aria-controls="guide-modal"
+          aria-expanded="false"
+        >
+          <span class="guide-btn-q" aria-hidden="true">?</span>
+          <span id="guide-btn-label" data-i18n="guideBtn">Guide / 使用说明</span>
+        </button>
+
+        <div class="ide-control">
+          <span class="ide-control-label" data-i18n="ideLabel">IDE</span>
+          <div id="ide-switch" class="ide-switch" role="group" aria-label="Default IDE"></div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Non-Fatal Collector Warning Strip (AGY / GIT / SWARM) -->
+    <div id="health-banner" class="health-banner" role="status" hidden>
+      <div id="health-banner-items" class="health-banner-items"></div>
+    </div>
+
+    <!-- Split Workspace: Left (~60% or ~100% when Git rail collapsed) Swarm Workflow + Timeline, Right Git & Conflicts -->
+    <main id="workspace" class="workspace">
+      <section id="swarm-pane" class="swarm-pane" aria-label="Swarm Collaboration Visualizer and Agent Tree">
+        <div class="pane-header">
+          <div class="pane-title-wrap">
+            <button id="toggle-graph-panel" type="button" class="panel-toggle-btn" aria-expanded="true">▾</button>
+            <h2 class="pane-title" data-i18n="swarmWorkflow">Swarm Workflow</h2>
+            <span id="agent-total-pill" class="count-pill mono tabular">0</span>
+          </div>
+          <div class="pane-actions">
+            <div class="seg-switch" role="group" aria-label="Swarm view mode">
+              <button type="button" class="seg-btn view-btn" data-view-mode="graph" aria-pressed="true" data-i18n="viewGraph">Workflow Graph</button>
+              <button type="button" class="seg-btn view-btn" data-view-mode="tree" aria-pressed="false" data-i18n="viewTree">Agent Tree</button>
+            </div>
+            <div class="seg-switch" role="group" aria-label="Filter swarm by repository">
+              <button type="button" class="seg-btn scope-btn" data-agent-scope="all" aria-pressed="true" data-i18n="scopeAll">All</button>
+              <button type="button" class="seg-btn scope-btn" data-agent-scope="repo" aria-pressed="false" data-i18n="scopeRepo">This Repo</button>
+            </div>
+            <button id="agents-expand-all" type="button" class="ghost-btn" data-i18n="expandAll" hidden>Expand</button>
+            <button id="agents-collapse-all" type="button" class="ghost-btn" data-i18n="collapseAll" hidden>Collapse</button>
+            <button id="toggle-swarm-fullscreen" type="button" class="ghost-btn" aria-pressed="false" data-i18n="paneFullscreen">Fullscreen</button>
+          </div>
+        </div>
+
+        <!-- Native Swarm Selector Tabs -->
+        <div id="swarm-selector-bar" class="swarm-selector-bar" role="tablist" aria-label="Active Swarms" hidden></div>
+
+        <!-- Active Swarm Goal Banner -->
+        <div id="swarm-goal-banner" class="swarm-goal-banner" hidden>
+          <div class="swarm-goal-text">
+            <div id="swarm-goal-title" class="swarm-goal-title"></div>
+            <div id="swarm-goal-line" class="swarm-goal-line"></div>
+          </div>
+          <div id="swarm-goal-stats" class="swarm-goal-stats tabular"></div>
+        </div>
+
+        <!-- Workflow Graph + Inspector + Live Handoff Timeline -->
+        <div id="workflow-view" class="workflow-view" hidden>
+          <!-- Fullscreen Focus Mode Floating Top Bar -->
+          <div id="focus-topbar" class="focus-topbar" aria-label="Fullscreen Focus Toolbar">
+            <div class="focus-topbar-left">
+              <div class="focus-brand">
+                <span id="focus-conn-dot" class="focus-conn-dot" data-state="connecting" aria-hidden="true"></span>
+                <span>agent-board</span>
+              </div>
+              <div id="focus-swarm-tabs" class="focus-swarm-tabs" role="tablist" aria-label="Active Swarms"></div>
+              <span id="focus-working-pill" class="focus-working-pill tabular">
+                <span class="kpi-dot working"></span>
+                <span id="focus-working-text" class="mono">0</span>
+              </span>
+            </div>
+            <div class="focus-topbar-right">
+              <div class="zoom-controls" role="group" aria-label="Graph zoom controls">
+                <button id="zoom-out-btn" type="button" class="zoom-btn" aria-label="Zoom out">−</button>
+                <button id="zoom-reset-btn" type="button" class="zoom-btn zoom-readout">100%</button>
+                <button id="zoom-in-btn" type="button" class="zoom-btn" aria-label="Zoom in">+</button>
+                <button id="zoom-fit-btn" type="button" class="zoom-btn" data-i18n="zoomFit">Fit</button>
+              </div>
+              <button id="exit-canvas-fullscreen" type="button" class="ghost-btn focus-exit-btn">
+                <span data-i18n="exitFocus">Exit Focus</span>
+                <span class="kbd-hint mono">Esc</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="graph-section" class="graph-section">
+            <div class="graph-toolbar">
+              <div class="graph-legend-inline" aria-label="Edge color legend">
+                <span class="edge-key k-brief"><span class="edge-swatch"></span><span data-i18n="edgeBrief">brief</span></span>
+                <span class="edge-key k-done"><span class="edge-swatch"></span><span data-i18n="edgeDone">done</span></span>
+                <span class="edge-key k-message"><span class="edge-swatch"></span><span data-i18n="edgeMessage">message</span></span>
+                <span class="edge-key k-blocked"><span class="edge-swatch is-dashed"></span><span data-i18n="edgeBlocked">blocked</span></span>
+                <span class="edge-key k-stall"><span class="edge-swatch is-dashed"></span><span data-i18n="edgeStall">stall</span></span>
+              </div>
+              <div class="graph-toolbar-actions">
+                <button id="graph-peer-flow" type="button" class="ghost-btn is-accent" aria-pressed="true">Peer Flow</button>
+                <button id="graph-show-coord" type="button" class="ghost-btn" aria-pressed="false">+ Coordinator</button>
+                <button id="graph-show-monitor" type="button" class="ghost-btn" aria-pressed="false">+ Monitor</button>
+                <button id="graph-reset-focus" type="button" class="ghost-btn" data-i18n="resetFocus">Reset Focus</button>
+              </div>
+            </div>
+            <div id="graph-canvas-scroll" class="graph-canvas-scroll"></div>
+          </div>
+
+          <!-- Selected Member / Edge Inspector Strip -->
+          <div id="inspector-strip" class="inspector-strip" hidden></div>
+
+          <!-- Drag-Resize Handle for Bottom Timeline Panel -->
+          <div id="timeline-resizer" class="timeline-resizer" role="separator" aria-orientation="horizontal" tabindex="0">
+            <span class="timeline-resizer-pill" aria-hidden="true"></span>
+          </div>
+
+          <!-- Live Handoff Timeline (Master-Detail with Click-to-Inspect Panel) -->
+          <div id="timeline-section" class="timeline-section" aria-label="Live Handoff Timeline">
+            <div class="timeline-header">
+              <div class="pane-title-wrap">
+                <button id="toggle-timeline-panel" type="button" class="panel-toggle-btn" aria-expanded="true">▾</button>
+                <h3 class="pane-title" data-i18n="handoffTimeline">Live Handoff Timeline</h3>
+                <span id="timeline-swarm-chip" class="timeline-swarm-chip mono" hidden></span>
+                <span id="timeline-count-pill" class="count-pill mono tabular">0</span>
+                <span id="timeline-active-filter" class="active-filter-pill" hidden>
+                  <span id="timeline-active-filter-text"></span>
+                  <button id="timeline-active-filter-clear" type="button" class="active-filter-clear" aria-label="Clear graph selection">×</button>
+                </span>
+              </div>
+              <div class="timeline-controls">
+                <div class="seg-switch" role="group" aria-label="Timeline view mode">
+                  <button type="button" class="seg-btn tl-view-btn" data-tl-view="list" aria-pressed="true" data-i18n="tlViewList">List</button>
+                  <button type="button" class="seg-btn tl-view-btn" data-tl-view="refs" aria-pressed="false" data-i18n="tlViewRefs">Ref Graph</button>
+                </div>
+                <button id="timeline-hide-isolated" type="button" class="ghost-btn" aria-pressed="true" hidden>Hide Isolated</button>
+                <div class="seg-switch" role="group" aria-label="Timeline event filter">
+                  <button type="button" class="seg-btn tl-filter-btn" data-tl-filter="all" aria-pressed="true" data-i18n="tlAll">All</button>
+                  <button type="button" class="seg-btn tl-filter-btn" data-tl-filter="handoffs" aria-pressed="false" data-i18n="tlHandoffs">Handoffs</button>
+                  <button type="button" class="seg-btn tl-filter-btn" data-tl-filter="alerts" aria-pressed="false" data-i18n="tlAlerts">Alerts</button>
+                </div>
+                <div id="ref-zoom-controls" class="zoom-controls" role="group" aria-label="Ref graph zoom controls" hidden>
+                  <button id="ref-zoom-out-btn" type="button" class="zoom-btn" aria-label="Zoom out">−</button>
+                  <button id="ref-zoom-reset-btn" type="button" class="zoom-btn zoom-readout">100%</button>
+                  <button id="ref-zoom-in-btn" type="button" class="zoom-btn" aria-label="Zoom in">+</button>
+                  <button id="ref-zoom-fit-btn" type="button" class="zoom-btn" data-i18n="zoomFit">Fit</button>
+                </div>
+                <button id="timeline-order-btn" type="button" class="ghost-btn mono">Newest ↓</button>
+                <button id="toggle-timeline-fullscreen" type="button" class="ghost-btn" aria-pressed="false" data-i18n="tlFullscreen">Fullscreen</button>
+              </div>
+            </div>
+            <div id="timeline-body" class="timeline-body">
+              <div id="timeline-list" class="timeline-list"></div>
+              <div id="timeline-ref-graph" class="timeline-ref-graph" aria-label="Causal Reference Graph" hidden>
+                <div id="ref-graph-legend" class="ref-graph-legend">
+                  <div class="ref-legend-items">
+                    <span class="ref-legend-key k-up"><span class="ref-legend-swatch"></span><span data-i18n="refLegendUpstream">Upstream Refs</span></span>
+                    <span class="ref-legend-key k-sel"><span class="ref-legend-swatch"></span><span data-i18n="refLegendSelected">Selected</span></span>
+                    <span class="ref-legend-key k-down"><span class="ref-legend-swatch"></span><span data-i18n="refLegendDownstream">Referenced By</span></span>
+                    <span id="ref-direction-hint" class="ref-direction-hint" data-i18n="refDirectionHint">Arrow: #A (cited / upstream) ──▶ #B (citing / downstream)</span>
+                  </div>
+                  <span id="ref-graph-summary" class="mono tabular"></span>
+                </div>
+                <div id="ref-graph-scroll" class="ref-graph-scroll"></div>
+              </div>
+              <aside id="event-detail-pane" class="event-detail-pane" aria-label="Board Event Detail Inspector" hidden></aside>
+            </div>
+          </div>
+        </div>
+
+        <!-- Recursive Agent Tree View (Fallback when no native swarms or manually selected) -->
+        <div id="tree-view" class="tree-view">
+          <div id="agent-summary-bar" class="sidebar-summary-bar tabular" hidden></div>
+          <div id="agent-tree-container" class="sidebar-body"></div>
+        </div>
+      </section>
+
+      <!-- Horizontal Drag-Resizer between Left Swarm Pane and Right Git/Files Pane -->
+      <div id="right-pane-resizer" class="right-pane-resizer" role="separator" aria-orientation="vertical" tabindex="0">
+        <span class="right-pane-resizer-pill" aria-hidden="true"></span>
+      </div>
+
+      <!-- Right Pane: Collapsible Git Column (Slim Rail when collapsed; Conflict Radar + Worktrees when expanded) -->
+      <section id="right-pane" class="main-pane" aria-label="Conflict Radar and Git Worktrees">
+        <div id="right-pane-rail" class="right-pane-rail">
+          <button id="rail-expand-btn" type="button" class="rail-expand-btn" aria-label="Expand Git panel" aria-expanded="false">◂</button>
+          <span id="rail-status-dot" class="rail-dot" aria-hidden="true"></span>
+          <span id="rail-status-label" class="rail-label mono tabular">Git · 0 dirty</span>
+        </div>
+
+        <div id="right-pane-content" class="right-pane-content">
+          <div class="right-pane-header">
+            <div class="pane-title-wrap">
+              <h2 id="right-pane-title" class="pane-title" data-i18n="gitAndConflicts">Git &amp; Conflicts</h2>
+              <span id="right-pane-summary-pill" class="count-pill mono tabular">0 dirty</span>
+            </div>
+            <div class="pane-actions">
+              <button id="toggle-right-pane-fullscreen" type="button" class="ghost-btn" aria-pressed="false" data-i18n="paneFullscreen">Fullscreen</button>
+              <button id="toggle-right-pane" type="button" class="ghost-btn" aria-expanded="true" data-i18n="hidePanel">Hide ▸</button>
+            </div>
+          </div>
+
+          <div id="conflict-radar-slot" class="conflict-radar-slot" data-pane="conflicts"></div>
+
+          <div id="worktree-section" class="worktree-section" data-pane="worktrees">
+            <div class="worktree-toolbar">
+              <div class="worktree-toolbar-left">
+                <button id="toggle-worktrees-panel" type="button" class="panel-toggle-btn" aria-expanded="true">▾</button>
+                <h2 id="worktree-section-title" class="pane-title" data-i18n="gitWorktrees">Git Worktrees</h2>
+                <span id="worktree-count-pill" class="count-pill mono tabular">0</span>
+              </div>
+              <div class="worktree-toolbar-actions">
+                <div class="worktree-toolbar-right">
+                  <input
+                    id="worktree-filter"
+                    type="search"
+                    class="filter-input"
+                    placeholder="Filter worktrees or files…"
+                    data-i18n-placeholder="filterWorktreesPlaceholder"
+                    aria-label="Filter worktrees or files"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                  <button id="wt-dirty-only" type="button" class="ghost-btn" aria-pressed="false" data-i18n="dirtyOnly">Dirty only</button>
+                  <button id="wt-expand-all" type="button" class="ghost-btn" data-i18n="expandAll">Expand</button>
+                  <button id="wt-collapse-all" type="button" class="ghost-btn" data-i18n="collapseAll">Collapse</button>
+                </div>
+                <button id="toggle-worktrees-fullscreen" type="button" class="ghost-btn" aria-pressed="false" data-i18n="paneFullscreen">Fullscreen</button>
+              </div>
+            </div>
+            <div id="worktree-list" class="worktree-list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Monitoring Guide Modal (? Guide / 使用说明) -->
+  <div id="guide-backdrop" class="guide-backdrop" hidden>
+    <div id="guide-modal" class="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+      <div class="guide-header">
+        <div class="guide-title-wrap">
+          <h2 id="guide-modal-title" class="guide-title" data-i18n="guideModalTitle">Monitoring Guide · 使用说明</h2>
+          <span id="guide-modal-subtitle" class="guide-subtitle" data-i18n="guideModalSubtitle">Out-of-Band agy /swarm Workflow &amp; Worktree Radar</span>
+        </div>
+        <div class="guide-close-wrap">
+          <span class="kbd-hint mono">Esc</span>
+          <button id="guide-close-btn" type="button" class="guide-close-btn" aria-label="Close guide">×</button>
+        </div>
+      </div>
+      <div id="guide-body" class="guide-body"></div>
+    </div>
+  </div>
+
+  <!-- Live Toast Notifications -->
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/ui/main.js"></script>
+</body>
+</html>

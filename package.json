@@ -1,0 +1,15 @@
+{
+  "name": "agent-board",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight local out-of-band multi-agent observability dashboard for Antigravity swarms and Git worktrees",
+  "type": "module",
+  "scripts": {
+    "dev": "bun scripts/gen-ui-manifest.ts && bun --watch src/server.ts",
+    "start": "bun run src/server.ts",
+    "gen:ui": "bun scripts/gen-ui-manifest.ts",
+    "build": "bun scripts/gen-ui-manifest.ts && bun build --compile src/server.ts --outfile agent-board",
+    "typecheck": "sh -c 'if command -v tsc >/dev/null 2>&1; then exec tsc --noEmit; fi; TSC=$(ls -d \"${BUN_INSTALL:-$HOME/.bun}\"/install/cache/typescript@*/bin/tsc 2>/dev/null | sort -V | tail -n 1); if [ -n \"$TSC\" ]; then exec bun \"$TSC\" --noEmit; fi; exec bunx --prefer-offline tsc --noEmit'",
+    "test": "bun test"
+  }
+}

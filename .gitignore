@@ -1,0 +1,18 @@
+# Compiled single binary (bun run build)
+/agent-board
+*.bun-build
+
+# Dependencies and tool caches
+node_modules/
+*.tsbuildinfo
+
+# Logs and local environment
+*.log
+.env
+.env.*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
