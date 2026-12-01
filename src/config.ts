@@ -8,9 +8,34 @@ export const DEFAULT_POLL_INTERVAL_MS = 1500;
 export const DEFAULT_SSE_HEARTBEAT_MS = 15000;
 export const DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 1000;
 export const DEFAULT_LOOKBACK_HOURS = 24;
+export const MAX_POLL_INTERVAL_MS = 2_147_483_647;
+export const MAX_LOOKBACK_HOURS = 8760;
 
+export const AGY_DB_FILE_NAME = "conversation_summaries.db";
+
+/**
+ * Antigravity data directories under `~/.gemini`, most current first. Which one
+ * is written depends on how the swarm was launched:
+ * - `antigravity`: Antigravity App and the unified 2.6.0+ builds
+ * - `antigravity-ide`: Antigravity IDE mode
+ * - `antigravity-cli`: standalone `agy` CLI
+ */
+export const AGY_DATA_DIR_NAMES = [
+  "antigravity",
+  "antigravity-ide",
+  "antigravity-cli",
+] as const;
+
+/** Every default DB location, in `AGY_DATA_DIR_NAMES` order. All of them are observed. */
+export function getDefaultAgyDbPaths(home: string = homedir()): string[] {
+  return AGY_DATA_DIR_NAMES.map((dirName) =>
+    join(home, ".gemini", dirName, AGY_DB_FILE_NAME),
+  );
+}
+
+/** Primary default DB location (first entry of `getDefaultAgyDbPaths`). */
 export function getDefaultAgyDbPath(home: string = homedir()): string {
-  return join(home, ".gemini", "antigravity-cli", "conversation_summaries.db");
+  return join(home, ".gemini", AGY_DATA_DIR_NAMES[0], AGY_DB_FILE_NAME);
 }
 
 export function getDefaultAgyBrainDir(dbPath: string): string {
@@ -21,30 +46,32 @@ function expandHome(inputPath: string, home: string): string {
   if (inputPath === "~") {
     return home;
   }
-  if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
+  if (inputPath.startsWith("~/")) {
     return join(home, inputPath.slice(2));
   }
   return inputPath;
 }
 
 function parsePort(raw: string, source: string): number {
-  if (!/^\d+$/.test(raw.trim())) {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
     throw new Error(`Invalid ${source}: "${raw}" (expected integer 1-65535)`);
   }
-  const value = Number.parseInt(raw.trim(), 10);
-  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 65535) {
     throw new Error(`Invalid ${source}: "${raw}" (expected integer 1-65535)`);
   }
   return value;
 }
 
-function parsePositiveInt(raw: string, source: string): number {
-  if (!/^\d+$/.test(raw.trim())) {
-    throw new Error(`Invalid ${source}: "${raw}" (expected positive integer)`);
+function parsePositiveInt(raw: string, source: string, max: number): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${source}: "${raw}" (expected integer 1-${max})`);
   }
-  const value = Number.parseInt(raw.trim(), 10);
-  if (!Number.isInteger(value) || value < 1) {
-    throw new Error(`Invalid ${source}: "${raw}" (expected positive integer)`);
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new Error(`Invalid ${source}: "${raw}" (expected integer 1-${max})`);
   }
   return value;
 }
@@ -121,10 +148,14 @@ export function formatUsage(): string {
     "Options:",
     `  --port, -p <port>   HTTP server port (env: PORT, default: ${DEFAULT_PORT})`,
     "  --repo <path>       Optional target git repo path (env: TARGET_REPO_PATH; omitted = auto-discover active Swarm repos, fallback: cwd)",
-    "  --db <path>         Antigravity SQLite DB path (env: AGY_DB_PATH, default: ~/.gemini/antigravity-cli/conversation_summaries.db)",
-    "  --brain-dir <path>  Antigravity brain root dir (env: AGY_BRAIN_DIR, default: <dirname(dbPath)>/brain)",
+    `  --db <path>         Antigravity SQLite DB path (env: AGY_DB_PATH, default: every existing ~/.gemini/{${AGY_DATA_DIR_NAMES.join(",")}}/${AGY_DB_FILE_NAME})`,
+    "  --brain-dir <path>  Antigravity brain root dir (env: AGY_BRAIN_DIR, default: brain/ next to each observed DB)",
     `  --host <host>       Bind host address (env: HOST, default: ${DEFAULT_HOST})`,
     "  --help, -h          Show this help message",
+    "",
+    "Environment:",
+    `  POLL_INTERVAL_MS    Snapshot polling interval in ms (1-${MAX_POLL_INTERVAL_MS}, default: ${DEFAULT_POLL_INTERVAL_MS})`,
+    `  LOOKBACK_HOURS      Recent session lookback window in hours (1-${MAX_LOOKBACK_HOURS}, default: ${DEFAULT_LOOKBACK_HOURS})`,
   ].join("\n");
 }
 
@@ -156,26 +187,38 @@ export function loadConfig(
       ? resolve(cwd, expandHome(repoRaw.trim(), home))
       : resolve(cwd);
 
+  // An explicit DB / brain dir is observed alone; otherwise every default
+  // Antigravity data directory is observed and merged.
   const dbRaw = cli.db ?? env.AGY_DB_PATH;
-  const dbPath =
+  const dbPaths =
     dbRaw && dbRaw.trim().length > 0
-      ? resolve(cwd, expandHome(dbRaw.trim(), home))
-      : getDefaultAgyDbPath(home);
+      ? [resolve(cwd, expandHome(dbRaw.trim(), home))]
+      : getDefaultAgyDbPaths(home);
+  const dbPath = dbPaths[0] ?? getDefaultAgyDbPath(home);
 
   const brainDirRaw = cli.brainDir ?? env.AGY_BRAIN_DIR;
-  const brainDir =
+  const brainDirs =
     brainDirRaw && brainDirRaw.trim().length > 0
-      ? resolve(cwd, expandHome(brainDirRaw.trim(), home))
-      : getDefaultAgyBrainDir(dbPath);
+      ? [resolve(cwd, expandHome(brainDirRaw.trim(), home))]
+      : dbPaths.map((path) => getDefaultAgyBrainDir(path));
+  const brainDir = brainDirs[0] ?? getDefaultAgyBrainDir(dbPath);
 
   const pollIntervalMs =
     env.POLL_INTERVAL_MS !== undefined && env.POLL_INTERVAL_MS.trim().length > 0
-      ? parsePositiveInt(env.POLL_INTERVAL_MS, "POLL_INTERVAL_MS")
+      ? parsePositiveInt(
+          env.POLL_INTERVAL_MS,
+          "POLL_INTERVAL_MS",
+          MAX_POLL_INTERVAL_MS,
+        )
       : DEFAULT_POLL_INTERVAL_MS;
 
   const lookbackHours =
     env.LOOKBACK_HOURS !== undefined && env.LOOKBACK_HOURS.trim().length > 0
-      ? parsePositiveInt(env.LOOKBACK_HOURS, "LOOKBACK_HOURS")
+      ? parsePositiveInt(
+          env.LOOKBACK_HOURS,
+          "LOOKBACK_HOURS",
+          MAX_LOOKBACK_HOURS,
+        )
       : DEFAULT_LOOKBACK_HOURS;
 
   return {
@@ -184,7 +227,9 @@ export function loadConfig(
     repoPath,
     repoExplicit,
     dbPath,
+    dbPaths,
     brainDir,
+    brainDirs,
     pollIntervalMs,
     sseHeartbeatMs: DEFAULT_SSE_HEARTBEAT_MS,
     sqliteBusyTimeoutMs: DEFAULT_SQLITE_BUSY_TIMEOUT_MS,

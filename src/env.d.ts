@@ -225,6 +225,7 @@ declare module "node:fs" {
   export function writeFileSync(path: string, data: string | Uint8Array): void;
   export function mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined;
   export function mkdtempSync(prefix: string): string;
+  export function utimesSync(path: string, atime: number, mtime: number): void;
   export function rmSync(
     path: string,
     options?: { recursive?: boolean; force?: boolean },

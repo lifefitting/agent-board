@@ -2,6 +2,7 @@ import { saveLang } from "./language.js";
 import { connectSse } from "./live.js";
 import { MIN_RIGHT_PANE_WIDTH_PX, MIN_TIMELINE_HEIGHT_PX } from "../core/constants.js";
 import { dom } from "../core/dom.js";
+import { normalizeFsPath } from "../core/format.js";
 import { collectParentAgentIds, getActiveRepoContext, isPanelCollapsed } from "../core/selectors.js";
 import { state } from "../core/state.js";
 import { saveRightPaneWidth, saveTimelineHeight } from "../core/storage.js";
@@ -118,12 +119,18 @@ export function bindControls() {
       if (document.body && document.body.classList) document.body.classList.add("is-resizing-right-pane");
     }
 
-    dom.rightPaneResizer.addEventListener("pointerdown", onRightResizeStart);
-    dom.rightPaneResizer.addEventListener("mousedown", onRightResizeStart);
-    window.addEventListener("pointermove", onRightResizeMove);
-    window.addEventListener("mousemove", onRightResizeMove);
-    window.addEventListener("pointerup", onRightResizeEnd);
-    window.addEventListener("mouseup", onRightResizeEnd);
+    const usePointer = typeof window.PointerEvent === "function";
+    if (usePointer) {
+      dom.rightPaneResizer.addEventListener("pointerdown", onRightResizeStart);
+      window.addEventListener("pointermove", onRightResizeMove);
+      window.addEventListener("pointerup", onRightResizeEnd);
+      window.addEventListener("pointercancel", onRightResizeEnd);
+    } else {
+      dom.rightPaneResizer.addEventListener("mousedown", onRightResizeStart);
+      window.addEventListener("mousemove", onRightResizeMove);
+      window.addEventListener("mouseup", onRightResizeEnd);
+    }
+    window.addEventListener("blur", onRightResizeEnd);
 
     dom.rightPaneResizer.addEventListener("dblclick", () => {
       state.rightPaneWidthPx = null;
@@ -173,12 +180,18 @@ export function bindControls() {
       if (document.body && document.body.classList) document.body.classList.add("is-resizing-timeline");
     }
 
-    dom.timelineResizer.addEventListener("pointerdown", onResizeStart);
-    dom.timelineResizer.addEventListener("mousedown", onResizeStart);
-    window.addEventListener("pointermove", onResizeMove);
-    window.addEventListener("mousemove", onResizeMove);
-    window.addEventListener("pointerup", onResizeEnd);
-    window.addEventListener("mouseup", onResizeEnd);
+    const usePointer = typeof window.PointerEvent === "function";
+    if (usePointer) {
+      dom.timelineResizer.addEventListener("pointerdown", onResizeStart);
+      window.addEventListener("pointermove", onResizeMove);
+      window.addEventListener("pointerup", onResizeEnd);
+      window.addEventListener("pointercancel", onResizeEnd);
+    } else {
+      dom.timelineResizer.addEventListener("mousedown", onResizeStart);
+      window.addEventListener("mousemove", onResizeMove);
+      window.addEventListener("mouseup", onResizeEnd);
+    }
+    window.addEventListener("blur", onResizeEnd);
 
     dom.timelineResizer.addEventListener("dblclick", () => {
       state.timelineHeightPx = null;
@@ -307,14 +320,14 @@ export function bindControls() {
   dom.wtExpandAll.addEventListener("click", () => {
     if (!state.snapshot) return;
     const worktrees = getActiveRepoContext(state.snapshot).worktrees;
-    for (const wt of worktrees) state.worktreeExpandOverrides.set(wt.path, true);
+    for (const wt of worktrees) state.worktreeExpandOverrides.set(normalizeFsPath(wt.path), true);
     renderWorktrees(state.snapshot);
   });
 
   dom.wtCollapseAll.addEventListener("click", () => {
     if (!state.snapshot) return;
     const worktrees = getActiveRepoContext(state.snapshot).worktrees;
-    for (const wt of worktrees) state.worktreeExpandOverrides.set(wt.path, false);
+    for (const wt of worktrees) state.worktreeExpandOverrides.set(normalizeFsPath(wt.path), false);
     renderWorktrees(state.snapshot);
   });
 

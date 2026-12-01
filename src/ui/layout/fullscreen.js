@@ -63,7 +63,8 @@ export function syncAllFullscreenUI() {
   applyRefSvgZoomDimensions();
 }
 
-export function setFullscreenPane(paneId) {
+export function setFullscreenPane(paneId, opts = {}) {
+  const skipRender = Boolean(opts && opts.skipRender);
   const next = resolveFullscreenRequest(paneId, {
     viewMode: state.snapshot ? getEffectiveViewMode(state.snapshot) : null,
     hasSelectedEvent: state.selectedEventSeq !== null,
@@ -77,7 +78,7 @@ export function setFullscreenPane(paneId) {
 
   syncAllFullscreenUI();
   applyPanelLayout(state.snapshot);
-  if (state.snapshot) {
+  if (!skipRender && state.snapshot) {
     if (prev === "timeline" || next === "timeline" || prev === "detail" || next === "detail") {
       renderSwarmPane(state.snapshot);
     }

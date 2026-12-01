@@ -8,6 +8,8 @@ import { loadSavedIde } from "../core/storage.js";
 import { openGuideModal, renderGuideModalContent } from "./guide.js";
 import { t } from "../i18n/index.js";
 
+let pendingIdeFetch = null;
+
 export function saveIde(ide) {
   if (!ALLOWED_IDES.has(ide)) return;
   state.ide = ide;
@@ -83,28 +85,25 @@ export function applyDetectedIdes(payload) {
 
   renderIdeSwitcher();
   updateAllIdeLabels();
-  renderGuideModalContent(state.snapshot);
+  if (state.guideOpen) renderGuideModalContent(state.snapshot);
 }
 
-export async function fetchDetectedIdes() {
-  try {
-    const resp = await fetch("/api/ides", { headers: { Accept: "application/json" } });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
-    applyDetectedIdes(data);
-  } catch (_err) {
-    // Graceful fallback if /api/ides is unreachable
-    const fallbackIds = ["cursor", "vscode", "xcode", "idea"];
-    const fallbackSet = new Set(fallbackIds);
-    const fallbackList = IDE_PRIORITY_ORDER.map((id) => ({
-      id,
-      label: IDE_DEFAULT_LABELS[id] || id,
-      installed: fallbackSet.has(id),
-      binaryPath: null,
-      source: null
-    }));
-    applyDetectedIdes({ ides: fallbackList, defaultIde: state.ide || "cursor" });
-  }
+export function fetchDetectedIdes() {
+  if (pendingIdeFetch) return pendingIdeFetch;
+  pendingIdeFetch = (async () => {
+    try {
+      const resp = await fetch("/api/ides", { headers: { Accept: "application/json" } });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      applyDetectedIdes(data);
+    } catch (_err) {
+      // Graceful fallback if /api/ides is unreachable: mark all IDEs as not installed
+      applyDetectedIdes({ ides: buildDefaultIdeCatalog(), defaultIde: null });
+    } finally {
+      pendingIdeFetch = null;
+    }
+  })();
+  return pendingIdeFetch;
 }
 
 export function createIdeSegmentButton(ideItem) {
@@ -200,6 +199,9 @@ export function updateAllIdeLabels() {
 }
 
 export async function openInIde(absolutePath, rawLine, busyElem, projectRoot) {
+  if (!state.idesLoaded) {
+    await (pendingIdeFetch || fetchDetectedIdes());
+  }
   if (!state.ide) {
     showToast("err", t("toastNoIdeTitle"), t("toastNoIdeDesc"), "NO_IDE_DETECTED");
     return;

@@ -235,6 +235,17 @@ describe("parseGitStatusPorcelain", () => {
       unstaged: true,
     });
   });
+
+  test("preserves backslashes in valid macOS filenames", () => {
+    const wtRoot = "/repo/wt-mac";
+    const raw = "?? src/foo\\bar.ts\0";
+    const changes = parseGitStatusPorcelain(raw, wtRoot);
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      path: "src/foo\\bar.ts",
+      absolutePath: join(wtRoot, "src/foo\\bar.ts"),
+    });
+  });
 });
 
 describe("detectConflicts", () => {
@@ -422,6 +433,98 @@ describe("GitWorktreeCollector (real temporary git repositories)", () => {
     expect(missingResult.data.worktrees).toEqual([]);
     expect(missingResult.data.conflicts).toEqual([]);
   });
+
+  test("terminates hung git subprocess on commandTimeoutMs and reports timeout in health", async () => {
+    const dir = createTempDir("agent-board-git-timeout-");
+    const fakeGit = join(dir, "fake-git.js");
+    writeFileSync(
+      fakeGit,
+      `#!${process.argv[0]!}\nawait Bun.sleep(10_000);\n`,
+    );
+    const chmodRes = Bun.spawnSync(["chmod", "755", fakeGit], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(chmodRes.exitCode).toBe(0);
+
+    const collector = new GitWorktreeCollector({
+      repoPath: dir,
+      commandTimeoutMs: 250,
+      gitBin: fakeGit,
+    });
+
+    const start = Date.now();
+    const result = await collector.collect();
+    const elapsedMs = Date.now() - start;
+
+    expect(elapsedMs).toBeLessThan(3000);
+    expect(result.health.ok).toBe(false);
+    expect(result.health.error).toContain("timed out after 250ms");
+    expect(result.data.worktrees).toEqual([]);
+  });
+
+  test("reports non-fatal health error when per-worktree git status fails or times out while keeping other worktrees", async () => {
+    const dir = createTempDir("agent-board-git-wt-fail-");
+    const wtGood = join(dir, "wt-good");
+    const wtHung = join(dir, "wt-hung");
+    mkdirSync(wtGood, { recursive: true });
+    mkdirSync(wtHung, { recursive: true });
+
+    const fakeGit = join(dir, "fake-git-partial.js");
+    const porcelainList = [
+      `worktree ${wtGood}`,
+      "HEAD 1111111111111111111111111111111111111111",
+      "branch refs/heads/main",
+      "",
+      `worktree ${wtHung}`,
+      "HEAD 2222222222222222222222222222222222222222",
+      "branch refs/heads/feat/hung",
+      "",
+    ].join("\n");
+
+    writeFileSync(
+      fakeGit,
+      [
+        `#!${process.argv[0]!}`,
+        "const args = process.argv.slice(2);",
+        `const listOut = ${JSON.stringify(porcelainList)};`,
+        `const hungPath = ${JSON.stringify(wtHung)};`,
+        'if (args.includes("worktree")) {',
+        "  process.stdout.write(listOut);",
+        "  process.exit(0);",
+        "}",
+        'if (args.includes("status")) {',
+        "  if (args.includes(hungPath)) {",
+        "    await Bun.sleep(10_000);",
+        "  }",
+        '  process.stdout.write(" M src/ok.ts\\0");',
+        "  process.exit(0);",
+        "}",
+      ].join("\n"),
+    );
+    const chmodRes = Bun.spawnSync(["chmod", "755", fakeGit], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(chmodRes.exitCode).toBe(0);
+
+    const collector = new GitWorktreeCollector({
+      repoPath: wtGood,
+      commandTimeoutMs: 400,
+      gitBin: fakeGit,
+    });
+
+    const result = await collector.collect();
+    expect(result.data.worktrees).toHaveLength(2);
+    const good = result.data.worktrees.find((w) => w.path === wtGood)!;
+    expect(good.isDirty).toBe(true);
+    expect(good.changes.map((c) => c.path)).toEqual(["src/ok.ts"]);
+    expect(result.health.ok).toBe(false);
+    expect(result.health.error).toContain(wtHung);
+    expect(result.health.error).toContain("timed out after 400ms");
+  });
 });
 
 describe("scanRecentWorkspaceFiles (non-git workspace fallback)", () => {
@@ -508,5 +611,19 @@ describe("scanRecentWorkspaceFiles (non-git workspace fallback)", () => {
     // Missing directory & non-directory path degrade gracefully to []
     expect(scanRecentWorkspaceFiles(join(root, "missing-dir"))).toEqual([]);
     expect(scanRecentWorkspaceFiles(fileNewest)).toEqual([]);
+  });
+
+  test("does not burn maxEntriesScanned budget on ignored directories, ignored files, or symlinks", () => {
+    const root = createTempDir("agent-board-scan-budget-");
+    mkdirSync(join(root, ".git"), { recursive: true });
+    mkdirSync(join(root, "node_modules"), { recursive: true });
+    mkdirSync(join(root, "dist"), { recursive: true });
+    mkdirSync(join(root, "build"), { recursive: true });
+    writeFileSync(join(root, ".DS_Store"), "junk");
+    writeFileSync(join(root, "z-real-file.ts"), "export const ok = 1;\n");
+
+    // Budget of 1 should still reach z-real-file.ts despite 5 skipped entries sorting ahead of it
+    const entries = scanRecentWorkspaceFiles(root, { maxEntriesScanned: 1 });
+    expect(entries.map((e) => e.path)).toEqual(["z-real-file.ts"]);
   });
 });

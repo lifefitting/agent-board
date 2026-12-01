@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listUiAssetPaths, UI_ROOT } from "../scripts/gen-ui-manifest.ts";
-import { createBoardServer, type BoardServerHandle, type UiBundle } from "../src/server.ts";
+import {
+  createBoardServer,
+  MAX_SSE_CLIENTS,
+  type BoardServerHandle,
+  type UiBundle,
+} from "../src/server.ts";
 import type { AppConfig, BoardSnapshot } from "../src/types.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -13,11 +18,13 @@ const activeServers: BoardServerHandle[] = [];
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
-  while (cleanups.length > 0) {
-    await cleanups.pop()?.();
-  }
+  const pendingCleanups = cleanups.splice(0, cleanups.length);
+  await Promise.all(pendingCleanups.map((fn) => fn()));
   while (activeServers.length > 0) {
-    await activeServers.pop()?.stop();
+    const s = activeServers.pop();
+    if (s) {
+      await s.stop();
+    }
   }
 });
 
@@ -29,7 +36,11 @@ interface TestBoard {
   setAgentCount(count: number): void;
 }
 
-function startBoard(pollIntervalMs: number, ui?: UiBundle): TestBoard {
+function startBoard(
+  pollIntervalMs: number,
+  ui?: UiBundle,
+  maxSseClients?: number,
+): TestBoard {
   const config: AppConfig = {
     host: "127.0.0.1",
     port: 0,
@@ -44,6 +55,7 @@ function startBoard(pollIntervalMs: number, ui?: UiBundle): TestBoard {
   let agentCount = 0;
   const handle = createBoardServer(config, {
     ui,
+    maxSseClients,
     collectors: {
       agyCollector: {
         name: "agy",
@@ -290,6 +302,63 @@ describe("demand-driven polling", () => {
     const atStop = board.collects();
     await Bun.sleep(POLL_MS * 10);
     expect(board.collects()).toBe(atStop);
+  });
+
+  test("refreshNow() after stop() does not invoke collectors", async () => {
+    const board = startBoard(60_000);
+    await startupCollected(board);
+    const beforeStop = board.collects();
+    const cached = board.handle.getLatestSnapshot();
+    expect(cached).not.toBeNull();
+
+    await board.handle.stop();
+    const afterStopSnap = await board.handle.refreshNow();
+    expect(afterStopSnap).toEqual(cached!);
+    expect(board.collects()).toBe(beforeStop);
+  });
+
+  test("SSE enforces MAX_SSE_CLIENTS cap with 503", async () => {
+    expect(MAX_SSE_CLIENTS).toBe(64);
+    const cap = 2;
+    const board = startBoard(60_000, undefined, cap);
+    await startupCollected(board);
+
+    const first = await openEventStream(board.handle.url);
+    await first.next();
+    const second = await openEventStream(board.handle.url);
+    await second.next();
+
+    const overflow = await fetch(`${board.handle.url}/api/events`);
+    expect(overflow.status).toBe(503);
+    await overflow.text();
+
+    // Closing one stream frees a slot
+    await second.close();
+    const deadline = Date.now() + 3000;
+    let recovered = false;
+    while (Date.now() < deadline) {
+      const abort = new AbortController();
+      const retry = await fetch(`${board.handle.url}/api/events`, {
+        signal: abort.signal,
+      });
+      if (retry.status === 200) {
+        const reader = retry.body!.getReader();
+        await reader.read();
+        cleanups.push(async () => {
+          abort.abort();
+          await reader.cancel().catch(() => {});
+        });
+        recovered = true;
+        break;
+      }
+      await retry.text();
+      await Bun.sleep(15);
+    }
+    expect(recovered).toBe(true);
+    await first.close();
+    await cleanups.pop()?.();
+    // Allow Bun.serve to process the client FINs before server.stop(true).
+    await Bun.sleep(50);
   });
 });
 

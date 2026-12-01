@@ -66,7 +66,9 @@ export function renderHeader(snapshot) {
     dom.repoAutoBadge.title = t("autoBadgeTitle");
   }
 
-  renderGuideModalContent(snapshot);
+  if (state.guideOpen) {
+    renderGuideModalContent(snapshot);
+  }
 
   dom.kpiWorking.textContent = String(working);
   dom.kpiWaiting.textContent = String(waiting);

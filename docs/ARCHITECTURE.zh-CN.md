@@ -33,6 +33,8 @@ agent-board 是面向 Antigravity（`agy`）`/swarm` 会话的本地只读看板
 
 仓库是从活跃的 Swarm 中自动发现的，所以看板无需配置。如果目录不是 Git 仓库，则退化为显示最近修改的文件列表。
 
+Antigravity 会根据启动方式把数据库和 brain 文件放在 `~/.gemini/` 下的不同目录：`antigravity`（App 及 2.6.0+ 统一版）、`antigravity-ide`（IDE 模式）或 `antigravity-cli`（独立 CLI）。看板默认读取其中所有存在的目录并合并；同一个会话或 Swarm 出现在多个目录时，保留最新的那份。`--db` / `--brain-dir` 可以把范围限定到单一位置。
+
 ### 按需轮询
 
 服务启动时采集一次。此后**只有在至少一个浏览器连接时**轮询定时器才会运行，没人看的时候不会启动 `git` 进程，也不会读取文件。空闲一段时间后再有请求到来（`/api/snapshot`、`/api/open` 或新的 SSE 连接）时，如果缓存的快照已超过一个轮询间隔，服务端会先重新采集。

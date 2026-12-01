@@ -25,10 +25,19 @@ import {
 } from "../types.ts";
 import { parseUtcTimestamp } from "./agy.ts";
 
-const LEADING_MENTIONS_REGEX = /^((?:@[a-z0-9_-]+[\s,;:]*)+)/i;
+const LEADING_MENTIONS_REGEX = /^((?:@[a-z0-9_-]+(?=$|[\s,;:])[\s,;:]*)+)/i;
 const SINGLE_MENTION_REGEX = /@([a-z0-9_-]+)/gi;
 const LEADING_TAG_REGEX = /^\[(done|stall|blocked|error)\](?:[\s:;-]*)/i;
 const SEQ_REF_REGEX = /(?:^|[^\w])#(\d+)\b/g;
+const SAFE_CONVERSATION_ID_REGEX = /^[a-zA-Z0-9._-]+$/;
+
+function isSafeConversationId(value: string): boolean {
+  return (
+    value !== "." &&
+    value !== ".." &&
+    SAFE_CONVERSATION_ID_REGEX.test(value)
+  );
+}
 
 export interface LocalSwarmCollectorOptions extends SwarmCollectorOptions {
   /** Optional lookback window in hours for filtering inactive swarms (default: 24) */
@@ -705,7 +714,7 @@ export function correlateSwarmWorktrees(
  */
 export class LocalSwarmCollector implements SwarmCollector {
   readonly name = "swarm";
-  private readonly brainDir: string;
+  private readonly brainDirs: readonly string[];
   private readonly defaultAgents: readonly AgentNode[];
   private readonly defaultWorktrees: readonly WorktreeInfo[];
   private readonly maxEvents: number;
@@ -715,7 +724,10 @@ export class LocalSwarmCollector implements SwarmCollector {
   private readonly nowMs: () => number;
 
   constructor(options: LocalSwarmCollectorOptions) {
-    this.brainDir = options.brainDir;
+    this.brainDirs =
+      options.brainDirs !== undefined && options.brainDirs.length > 0
+        ? Array.from(new Set(options.brainDirs))
+        : [options.brainDir];
     this.defaultAgents = options.agents ?? [];
     this.defaultWorktrees = options.worktrees ?? [];
     this.maxEvents =
@@ -767,11 +779,53 @@ export class LocalSwarmCollector implements SwarmCollector {
 
     const swarmJson = readJsonObjectSafe(swarmJsonPath);
     const membersJson = readJsonObjectSafe(membersJsonPath);
-    const planJson = readJsonObjectSafe(planJsonPath);
 
     const swarmId = nonEmptyString(swarmJson?.swarm_id) ?? rootConversationId;
     const createdAt = nonEmptyString(swarmJson?.created_at) ?? "";
     const createdAtMs = parseUtcTimestamp(createdAt).updatedAtMs;
+
+    // Parse members.json raw entries early so lookback cutoff can short-circuit
+    // before reading plan.json, board.jsonl, or subagents/*.json.
+    const rawMembersRecord: Record<string, RawSwarmMemberRecord> = {};
+    if (membersJson && isPlainObject(membersJson.members)) {
+      for (const [name, entry] of Object.entries(membersJson.members)) {
+        if (isPlainObject(entry)) {
+          rawMembersRecord[name] = entry as RawSwarmMemberRecord;
+        }
+      }
+    }
+
+    const rootAgent = agentById.get(rootConversationId) ?? null;
+    let maxLinkedAgentUpdatedAtMs = rootAgent?.updatedAtMs ?? 0;
+    for (const [name, raw] of Object.entries(rawMembersRecord)) {
+      const isCoord = raw.role === "coordinator" || name === "coordinator";
+      const cid =
+        nonEmptyString(raw.conversation_id) ??
+        (isCoord ? rootConversationId : null);
+      if (cid !== null) {
+        const linked = agentById.get(cid);
+        if (linked && linked.updatedAtMs > maxLinkedAgentUpdatedAtMs) {
+          maxLinkedAgentUpdatedAtMs = linked.updatedAtMs;
+        }
+      }
+    }
+
+    // Cheap activity timestamp check across swarm metadata files, created_at,
+    // and linked SQLite agents BEFORE reading board.jsonl or subagents/*.json.
+    const activityMs = Math.max(
+      createdAtMs,
+      getMtimeMsSafe(swarmJsonPath),
+      getMtimeMsSafe(membersJsonPath),
+      getMtimeMsSafe(planJsonPath),
+      getMtimeMsSafe(boardJsonlPath),
+      maxLinkedAgentUpdatedAtMs,
+    );
+
+    if (activityMs < cutoffMs) {
+      return null;
+    }
+
+    const planJson = readJsonObjectSafe(planJsonPath);
 
     // Parse optional plan.json (goal, tasks, threads)
     let goal: SwarmGoal | null = null;
@@ -828,16 +882,6 @@ export class LocalSwarmCollector implements SwarmCollector {
       }
     }
 
-    // Parse members.json raw entries
-    const rawMembersRecord: Record<string, RawSwarmMemberRecord> = {};
-    if (membersJson && isPlainObject(membersJson.members)) {
-      for (const [name, entry] of Object.entries(membersJson.members)) {
-        if (isPlainObject(entry)) {
-          rawMembersRecord[name] = entry as RawSwarmMemberRecord;
-        }
-      }
-    }
-
     // Build roster set for validating leading @mentions in board.jsonl
     const rosterNames = new Set<string>(Object.keys(rawMembersRecord));
     for (const thread of threads) {
@@ -849,8 +893,8 @@ export class LocalSwarmCollector implements SwarmCollector {
       rosterNames.add("coordinator");
     }
 
-    // Parse board.jsonl (tolerating partial/corrupt lines)
-    const allEvents: SwarmEvent[] = [];
+    // Parse board.jsonl (tolerating partial/corrupt lines; deduplicating by seq, last valid wins)
+    const eventsBySeq = new Map<number, SwarmEvent>();
     if (existsSync(boardJsonlPath)) {
       try {
         const rawBoard = readFileSync(boardJsonlPath, "utf8");
@@ -863,7 +907,7 @@ export class LocalSwarmCollector implements SwarmCollector {
             this.maxDetailLength,
           );
           if (event !== null) {
-            allEvents.push(event);
+            eventsBySeq.set(event.seq, event);
           }
         }
       } catch {
@@ -871,7 +915,9 @@ export class LocalSwarmCollector implements SwarmCollector {
       }
     }
 
-    allEvents.sort((a, b) => a.seq - b.seq);
+    const allEvents = Array.from(eventsBySeq.values()).sort(
+      (a, b) => a.seq - b.seq,
+    );
     const boardHead =
       allEvents.length > 0 ? allEvents[allEvents.length - 1]!.seq : 0;
 
@@ -883,9 +929,6 @@ export class LocalSwarmCollector implements SwarmCollector {
         : allEvents;
 
     // Enrich members with SQLite agents, optional subagent descriptors, and worktrees
-    const rootAgent = agentById.get(rootConversationId) ?? null;
-    let maxLinkedAgentUpdatedAtMs = rootAgent?.updatedAtMs ?? 0;
-
     const members: SwarmMemberNode[] = [];
     for (const [name, raw] of Object.entries(rawMembersRecord)) {
       const role: "coordinator" | "worker" =
@@ -899,10 +942,6 @@ export class LocalSwarmCollector implements SwarmCollector {
 
       const linkedAgent =
         conversationId !== null ? (agentById.get(conversationId) ?? null) : null;
-
-      if (linkedAgent && linkedAgent.updatedAtMs > maxLinkedAgentUpdatedAtMs) {
-        maxLinkedAgentUpdatedAtMs = linkedAgent.updatedAtMs;
-      }
 
       const phase = nonEmptyString(raw.phase) ?? "";
       const wakeMode = normalizeWakeMode(raw.wake_mode);
@@ -950,7 +989,7 @@ export class LocalSwarmCollector implements SwarmCollector {
         addWorkspaces(linkedAgent.workspaces);
       }
 
-      if (conversationId !== null) {
+      if (conversationId !== null && isSafeConversationId(conversationId)) {
         const subagentJson = readJsonObjectSafe(
           join(subagentsDir, `${conversationId}.json`),
         );
@@ -999,20 +1038,6 @@ export class LocalSwarmCollector implements SwarmCollector {
       }
       return compareStrings(a.name, b.name);
     });
-
-    // Activity timestamp across swarm metadata files, created_at, and linked SQLite agents
-    const activityMs = Math.max(
-      createdAtMs,
-      getMtimeMsSafe(swarmJsonPath),
-      getMtimeMsSafe(membersJsonPath),
-      getMtimeMsSafe(planJsonPath),
-      getMtimeMsSafe(boardJsonlPath),
-      maxLinkedAgentUpdatedAtMs,
-    );
-
-    if (activityMs < cutoffMs) {
-      return null;
-    }
 
     const title =
       nonEmptyString(membersJson?.title) ??
@@ -1071,27 +1096,17 @@ export class LocalSwarmCollector implements SwarmCollector {
   async collect(
     context?: SwarmCollectContext,
   ): Promise<CollectorOutput<SwarmGraph[]>> {
-    if (!existsSync(this.brainDir)) {
+    // Antigravity keeps one brain directory per launch mode, so a candidate
+    // that does not exist is normal as long as another one does.
+    const presentBrainDirs = this.brainDirs.filter((dir) => existsSync(dir));
+    if (presentBrainDirs.length === 0) {
+      const searched = this.brainDirs.join(", ");
       return {
         data: [],
         health: {
           ok: false,
-          source: this.brainDir,
-          error: `Brain directory not found: ${this.brainDir}`,
-        },
-      };
-    }
-
-    let entries;
-    try {
-      entries = readdirSync(this.brainDir, { withFileTypes: true });
-    } catch (error) {
-      return {
-        data: [],
-        health: {
-          ok: false,
-          source: this.brainDir,
-          error: `Failed to read brain directory: ${formatErrorMessage(error)}`,
+          source: searched,
+          error: `Brain directory not found: ${searched}`,
         },
       };
     }
@@ -1105,30 +1120,54 @@ export class LocalSwarmCollector implements SwarmCollector {
     const worktreeCandidates = buildWorktreeCandidates(worktrees);
     const cutoffMs = this.nowMs() - this.lookbackHours * 3_600_000;
 
-    const collected: Array<{ graph: SwarmGraph; activityMs: number }> = [];
+    // Keyed by root conversation id: a swarm present in several brain
+    // directories keeps the copy with the most recent activity.
+    const collectedByRoot = new Map<
+      string,
+      { graph: SwarmGraph; activityMs: number }
+    >();
+    const failures: string[] = [];
 
-    for (const entry of entries) {
-      const rootDir = join(this.brainDir, entry.name);
-      const isDir =
-        entry.isDirectory() ||
-        (entry.isSymbolicLink() && isDirectorySafe(rootDir));
-      if (!isDir) continue;
-
+    for (const brainDir of presentBrainDirs) {
+      let entries;
       try {
-        const result = this.collectSingleSwarm(
-          entry.name,
-          rootDir,
-          agentById,
-          worktreeCandidates,
-          cutoffMs,
+        entries = readdirSync(brainDir, { withFileTypes: true });
+      } catch (error) {
+        const message = `Failed to read brain directory: ${formatErrorMessage(error)}`;
+        failures.push(
+          presentBrainDirs.length > 1 ? `${brainDir}: ${message}` : message,
         );
-        if (result !== null) {
-          collected.push(result);
+        continue;
+      }
+
+      for (const entry of entries) {
+        const rootDir = join(brainDir, entry.name);
+        const isDir =
+          entry.isDirectory() ||
+          (entry.isSymbolicLink() && isDirectorySafe(rootDir));
+        if (!isDir) continue;
+
+        try {
+          const result = this.collectSingleSwarm(
+            entry.name,
+            rootDir,
+            agentById,
+            worktreeCandidates,
+            cutoffMs,
+          );
+          if (result !== null) {
+            const existing = collectedByRoot.get(entry.name);
+            if (!existing || result.activityMs > existing.activityMs) {
+              collectedByRoot.set(entry.name, result);
+            }
+          }
+        } catch {
+          // Isolate malformed/inaccessible individual swarm folders so other swarms remain visible
         }
-      } catch {
-        // Isolate malformed/inaccessible individual swarm folders so other swarms remain visible
       }
     }
+
+    const collected = Array.from(collectedByRoot.values());
 
     // Newest activity first, tie-break deterministically by rootConversationId
     collected.sort((a, b) => {
@@ -1146,12 +1185,13 @@ export class LocalSwarmCollector implements SwarmCollector {
       ? correlateSwarmWorktrees(graphs, worktreesByRepo)
       : graphs;
 
+    const source = presentBrainDirs.join(", ");
     return {
       data: finalGraphs,
-      health: {
-        ok: true,
-        source: this.brainDir,
-      },
+      health:
+        failures.length === 0
+          ? { ok: true, source }
+          : { ok: false, source, error: failures.join("; ") },
     };
   }
 }

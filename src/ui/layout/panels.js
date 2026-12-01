@@ -25,7 +25,7 @@ export function syncPanelStatesForSnapshot(snapshot) {
       state.manualPanelState.rightPane = null;
     }
     if (!state.closedDuringConflict.conflicts && isPanelCollapsed("conflicts", snapshot)) {
-      state.manualPanelState.conflicts = false;
+      state.manualPanelState.conflicts = null;
     }
   }
   state.prevConflictCount = conflictCount;

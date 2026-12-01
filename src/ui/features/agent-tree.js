@@ -3,7 +3,7 @@ import { createChevronSvg } from "../components/icons.js";
 import { createRoleIconSvg } from "../components/role-icon.js";
 import { dom } from "../core/dom.js";
 import { formatRelativeTime, sanitizeRole, sanitizeStatus, shortBasename } from "../core/format.js";
-import { buildRepoMatchRoots, getActiveRepoContext, getEffectiveViewMode, pathMatchesRoots } from "../core/selectors.js";
+import { buildRepoMatchRoots, getEffectiveViewMode, getScopeRepoContext, pathMatchesRoots } from "../core/selectors.js";
 import { state } from "../core/state.js";
 import { openGuideModal } from "./guide.js";
 import { setAgentScope } from "./swarm-pane.js";
@@ -130,8 +130,9 @@ export function renderAgentTree(snapshot) {
   const watchedDb = (agyHealth && agyHealth.source) || snapshot.dbPath || "~/.gemini/antigravity-cli/conversation_summaries.db";
 
   const isRepoScoped = state.agentScope === "repo";
+  const scopeRepoCtx = getScopeRepoContext(snapshot);
   const visibleAgents = isRepoScoped
-    ? filterAgentForestByRepo(allAgents, buildRepoMatchRoots(snapshot))
+    ? filterAgentForestByRepo(allAgents, buildRepoMatchRoots(snapshot, scopeRepoCtx))
     : allAgents;
 
   const totalCount = Number(summary.totalAgents || countAgentNodes(allAgents));
@@ -203,7 +204,7 @@ export function renderAgentTree(snapshot) {
   }
 
   if (isRepoScoped && visibleAgents.length === 0) {
-    const activeRepoPath = getActiveRepoContext(snapshot).repoPath;
+    const activeRepoPath = scopeRepoCtx.repoPath;
     const card = el("div", "state-card");
     card.appendChild(el("div", "state-card-title", t("agyNoRepoMatchTitle")));
     card.appendChild(el("div", "state-card-desc", t("agyNoRepoMatchDesc", { total: totalCount })));

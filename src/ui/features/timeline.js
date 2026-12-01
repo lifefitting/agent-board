@@ -16,8 +16,8 @@ import { applyPanelLayout, saveManualPanels } from "../layout/panels.js";
 export function selectTimelineEvent(seq, shouldScrollAndFlash) {
   const activeSwarm = state.snapshot ? resolveActiveSwarm(state.snapshot).active : null;
   const allEvents = activeSwarm && Array.isArray(activeSwarm.events) ? activeSwarm.events : [];
-  const exists = allEvents.some((ev) => ev && ev.seq === seq);
-  if (!exists) {
+  const targetEv = allEvents.find((ev) => ev && ev.seq === seq) || null;
+  if (!targetEv) {
     showToast("err", t("toastEventMissingTitle", { seq }), t("toastEventMissingMsg"));
     return;
   }
@@ -29,45 +29,67 @@ export function selectTimelineEvent(seq, shouldScrollAndFlash) {
     if (state.snapshot) applyPanelLayout(state.snapshot);
   }
 
+  let filtersCleared = false;
+  const { coordName } = findSwarmHubNames(activeSwarm);
+  const activeEdge = state.selectedEdgeId
+    ? (Array.isArray(activeSwarm.edges) ? activeSwarm.edges.find((e) => e.id === state.selectedEdgeId) : null)
+    : null;
+  const matchesCurrentFilters = (ev) => {
+    if (!eventMatchesKindFilter(ev, coordName)) return false;
+    if (state.selectedNodeName) {
+      const targets = Array.isArray(ev.targets) ? ev.targets : [];
+      if (ev.from !== state.selectedNodeName && !targets.includes(state.selectedNodeName)) return false;
+    } else if (activeEdge) {
+      const targets = Array.isArray(ev.targets) ? ev.targets : [];
+      if (ev.from !== activeEdge.from || !targets.includes(activeEdge.to)) return false;
+    }
+    return true;
+  };
+
+  if (!matchesCurrentFilters(targetEv) && (state.timelineKindFilter !== "all" || state.selectedNodeName || state.selectedEdgeId)) {
+    state.timelineKindFilter = "all";
+    state.selectedNodeName = null;
+    state.selectedEdgeId = null;
+    filtersCleared = true;
+  }
+
+  if (state.timelineViewMode === "refs" && state.hideIsolatedRefs) {
+    const filteredForRefs = allEvents.filter((ev) => ev && (filtersCleared || matchesCurrentFilters(ev)));
+    const seqSet = new Set(filteredForRefs.map((ev) => ev.seq));
+    const hasAnyChain = filteredForRefs.some((ev) => (
+      Array.isArray(ev.refs) && ev.refs.some((r) => {
+        const rSeq = Number(r);
+        return Number.isFinite(rSeq) && rSeq < ev.seq && seqSet.has(rSeq);
+      })
+    ));
+    if (hasAnyChain) {
+      const hasOutgoing = Array.isArray(targetEv.refs) && targetEv.refs.some((r) => {
+        const rSeq = Number(r);
+        return Number.isFinite(rSeq) && rSeq < targetEv.seq && seqSet.has(rSeq);
+      });
+      const hasIncoming = filteredForRefs.some((other) => (
+        other && other.seq > targetEv.seq && Array.isArray(other.refs) && other.refs.some((r) => Number(r) === targetEv.seq)
+      ));
+      if (!hasOutgoing && !hasIncoming) {
+        state.hideIsolatedRefs = false;
+      }
+    }
+  }
+
   if (state.snapshot) {
     renderSwarmPane(state.snapshot);
+    if (filtersCleared) renderWorktrees(state.snapshot);
   }
 
   if (state.timelineViewMode === "refs" && dom.refGraphScroll) {
-    let refNode = dom.refGraphScroll.querySelector(`[data-ref-seq="${seq}"]`);
-    if (!refNode && state.hideIsolatedRefs) {
-      state.hideIsolatedRefs = false;
-      if (state.snapshot) renderSwarmPane(state.snapshot);
-      refNode = dom.refGraphScroll.querySelector(`[data-ref-seq="${seq}"]`);
-    }
-    if (!refNode && (state.timelineKindFilter !== "all" || state.selectedNodeName || state.selectedEdgeId)) {
-      state.timelineKindFilter = "all";
-      state.selectedNodeName = null;
-      state.selectedEdgeId = null;
-      if (state.snapshot) {
-        renderSwarmPane(state.snapshot);
-        renderWorktrees(state.snapshot);
-      }
-      refNode = dom.refGraphScroll.querySelector(`[data-ref-seq="${seq}"]`);
-    }
+    const refNode = dom.refGraphScroll.querySelector(`[data-ref-seq="${seq}"]`);
     if (shouldScrollAndFlash && refNode && typeof refNode.scrollIntoView === "function") {
       refNode.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
     }
     return;
   }
 
-  let row = dom.timelineList.querySelector(`[data-event-seq="${seq}"]`);
-  if (!row && (state.timelineKindFilter !== "all" || state.selectedNodeName || state.selectedEdgeId)) {
-    state.timelineKindFilter = "all";
-    state.selectedNodeName = null;
-    state.selectedEdgeId = null;
-    if (state.snapshot) {
-      renderSwarmPane(state.snapshot);
-      renderWorktrees(state.snapshot);
-    }
-    row = dom.timelineList.querySelector(`[data-event-seq="${seq}"]`);
-  }
-
+  const row = dom.timelineList.querySelector(`[data-event-seq="${seq}"]`);
   if (shouldScrollAndFlash && row) {
     if (typeof row.scrollIntoView === "function") {
       row.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -82,13 +104,16 @@ export function closeEventDetail() {
   if (state.selectedEventSeq === null) return;
   state.selectedEventSeq = null;
   if (state.fullscreenPane === "detail") {
-    setFullscreenPane(null);
+    setFullscreenPane(null, { skipRender: true });
   }
   if (state.snapshot) renderSwarmPane(state.snapshot);
 }
 
 export function focusEventInGraph(ev, swarm) {
   if (!ev || !swarm) return;
+  if (state.fullscreenPane === "timeline" || state.fullscreenPane === "detail") {
+    setFullscreenPane(null, { skipRender: true });
+  }
   if (isPanelCollapsed("graph", state.snapshot)) {
     state.manualPanelState.graph = false;
     saveManualPanels();
@@ -140,8 +165,9 @@ export async function copyEventText(ev) {
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
+      const copied = document.execCommand("copy");
       ta.remove();
+      if (!copied) throw new Error("Clipboard copy failed");
     }
     showToast("ok", t("toastCopiedTitle", { seq: ev.seq }), t("toastCopiedMsg", { n: text.length }));
   } catch (err) {
@@ -149,16 +175,16 @@ export async function copyEventText(ev) {
   }
 }
 
-export function eventMatchesKindFilter(ev) {
+export function eventMatchesKindFilter(ev, coordName = "coordinator") {
   if (state.timelineKindFilter === "all") return true;
   if (state.timelineKindFilter === "alerts") {
     return ev.kind === "stall" || ev.kind === "blocked";
   }
   if (state.timelineKindFilter === "handoffs") {
     if (ev.kind === "done") return true;
-    if (ev.kind === "message" && ev.from !== "coordinator") {
+    if (ev.kind === "message" && ev.from !== coordName) {
       const targets = Array.isArray(ev.targets) ? ev.targets : [];
-      return targets.some((tg) => tg !== "coordinator" && tg !== "all");
+      return targets.some((tg) => tg !== coordName && tg !== "all");
     }
     return false;
   }
@@ -166,16 +192,20 @@ export function eventMatchesKindFilter(ev) {
 }
 
 export function getEventKindLabel(kind) {
-  if (state.lang === "zh") {
-    const zhLabels = { brief: "派发", done: "完成", message: "消息", stall: "卡顿", blocked: "阻塞", broadcast: "全员" };
-    return zhLabels[kind] || kind.toUpperCase();
-  }
-  const enLabels = { brief: "BRIEF", done: "DONE", message: "MSG", stall: "STALL", blocked: "BLOCKED", broadcast: "ALL" };
-  return enLabels[kind] || kind.toUpperCase();
+  const keyMap = {
+    brief: "evKindBrief",
+    done: "evKindDone",
+    message: "evKindMessage",
+    stall: "evKindStall",
+    blocked: "evKindBlocked",
+    broadcast: "evKindBroadcast"
+  };
+  return keyMap[kind] ? t(keyMap[kind]) : String(kind || "").toUpperCase();
 }
 
 export function renderHandoffTimeline(swarm) {
   const allEvents = Array.isArray(swarm.events) ? swarm.events : [];
+  const { coordName } = findSwarmHubNames(swarm);
   const activeEdge = state.selectedEdgeId
     ? (Array.isArray(swarm.edges) ? swarm.edges.find((e) => e.id === state.selectedEdgeId) : null)
     : null;
@@ -192,7 +222,7 @@ export function renderHandoffTimeline(swarm) {
 
   const filtered = allEvents.filter((ev) => {
     if (!ev) return false;
-    if (!eventMatchesKindFilter(ev)) return false;
+    if (!eventMatchesKindFilter(ev, coordName)) return false;
     if (state.selectedNodeName) {
       const targets = Array.isArray(ev.targets) ? ev.targets : [];
       if (ev.from !== state.selectedNodeName && !targets.includes(state.selectedNodeName)) return false;
@@ -221,11 +251,16 @@ export function renderHandoffTimeline(swarm) {
   if (dom.timelineHideIsolated && !isRefsMode) dom.timelineHideIsolated.hidden = true;
 
   if (isRefsMode) {
-    renderRefGraph(swarm, filtered);
-    renderEventDetailPane(swarm, ordered);
+    const visibleSeqs = renderRefGraph(swarm, filtered);
+    const navEvents = visibleSeqs instanceof Set
+      ? ordered.filter((ev) => ev && visibleSeqs.has(ev.seq))
+      : ordered;
+    state.lastRenderedTimelineEvents = navEvents;
+    renderEventDetailPane(swarm, navEvents);
     return;
   }
 
+  const prevScrollTop = dom.timelineList.scrollTop;
   dom.timelineList.replaceChildren();
   if (ordered.length === 0) {
     const empty = el("div", "state-card");
@@ -233,6 +268,7 @@ export function renderHandoffTimeline(swarm) {
     empty.appendChild(el("div", "state-card-title", t("noMatchingEventsTitle")));
     empty.appendChild(el("div", "state-card-desc", allEvents.length === 0 ? t("noEventsYetDesc") : t("noFilteredEventsDesc")));
     dom.timelineList.appendChild(empty);
+    dom.timelineList.scrollTop = prevScrollTop;
     renderEventDetailPane(swarm, ordered);
     return;
   }
@@ -244,7 +280,7 @@ export function renderHandoffTimeline(swarm) {
     row.setAttribute("data-event-seq", String(ev.seq));
     row.setAttribute("role", "button");
     row.setAttribute("tabindex", "0");
-    row.setAttribute("aria-selected", isSelected ? "true" : "false");
+    row.setAttribute("aria-pressed", isSelected ? "true" : "false");
 
     row.appendChild(el("span", "ev-seq mono", `#${ev.seq}`));
 
@@ -305,6 +341,7 @@ export function renderHandoffTimeline(swarm) {
 
     row.addEventListener("click", () => selectTimelineEvent(ev.seq, false));
     row.addEventListener("keydown", (evt) => {
+      if (evt.target && evt.target !== row) return;
       if (evt.key === "Enter" || evt.key === " ") {
         evt.preventDefault();
         selectTimelineEvent(ev.seq, false);
@@ -314,5 +351,6 @@ export function renderHandoffTimeline(swarm) {
     dom.timelineList.appendChild(row);
   }
 
+  dom.timelineList.scrollTop = prevScrollTop;
   renderEventDetailPane(swarm, ordered);
 }

@@ -39,7 +39,9 @@ export function applyStaticI18n() {
   setConnState(state.connState);
   renderIdeSwitcher();
   updateAllIdeLabels();
-  renderGuideModalContent(state.snapshot);
+  if (state.guideOpen) {
+    renderGuideModalContent(state.snapshot);
+  }
 }
 
 export function saveLang(nextLang) {
@@ -54,6 +56,7 @@ export function saveLang(nextLang) {
     renderConflictRadar(state.snapshot);
     renderWorktrees(state.snapshot);
   } else {
+    applyPanelLayout(null);
     renderLoadingState();
   }
   refreshRelativeTimes();

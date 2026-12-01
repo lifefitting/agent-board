@@ -18,14 +18,25 @@ export interface AppConfig {
   repoPath: string;
   /** True when `--repo` or `TARGET_REPO_PATH` was explicitly passed; false when defaulting to `cwd` */
   repoExplicit?: boolean;
-  /** Resolved absolute path to Antigravity conversation_summaries.db */
+  /** Resolved absolute path to the primary Antigravity conversation_summaries.db */
   dbPath: string;
   /**
-   * Resolved absolute path to Antigravity brain root directory containing
-   * `<root_conversation_id>/.system_generated/swarm/` files.
+   * Every conversation_summaries.db to observe and merge, primary first.
+   * Defaults to `[dbPath]`. Without `--db`/`AGY_DB_PATH` this lists all default
+   * Antigravity data directories (`~/.gemini/{antigravity,antigravity-ide,antigravity-cli}`).
+   */
+  dbPaths?: string[];
+  /**
+   * Resolved absolute path to the primary Antigravity brain root directory
+   * containing `<root_conversation_id>/.system_generated/swarm/` files.
    * Defaults to `join(dirname(dbPath), "brain")`.
    */
   brainDir?: string;
+  /**
+   * Every brain root directory to observe and merge, primary first.
+   * Defaults to `[brainDir]`, or `brain/` next to each of `dbPaths`.
+   */
+  brainDirs?: string[];
   /** Snapshot polling interval in milliseconds (default: 1500) */
   pollIntervalMs: number;
   /** SSE keep-alive heartbeat comment interval in milliseconds (default: 15000) */
@@ -64,7 +75,7 @@ export type AgentStatus =
 export type AgentRole = "coordinator" | "worker" | "standalone";
 
 /**
- * Real row projection from `~/.gemini/antigravity-cli/conversation_summaries.db`
+ * Real row projection from `~/.gemini/<antigravity data dir>/conversation_summaries.db`
  * table `conversation_summaries` (optionally LEFT JOIN `conversation_parents`).
  */
 export interface RawConversationSummaryRow {
@@ -525,6 +536,11 @@ export interface WorktreeCollector extends Collector<GitWorktreeData> {
 
 export interface AgyCollectorOptions {
   dbPath: string;
+  /**
+   * Every DB to read and merge into one forest. Defaults to `[dbPath]`.
+   * Missing files are skipped as long as at least one of them exists.
+   */
+  dbPaths?: readonly string[];
   busyTimeoutMs?: number;
   lookbackHours?: number;
   /** Optional clock provider for deterministic unit tests */
@@ -533,11 +549,20 @@ export interface AgyCollectorOptions {
 
 export interface GitWorktreeCollectorOptions {
   repoPath: string;
+  /** Maximum duration in milliseconds for each git subprocess (default: 10000) */
+  commandTimeoutMs?: number;
+  /** Optional git binary path override (default: "git"; mainly for tests) */
+  gitBin?: string;
 }
 
 export interface SwarmCollectorOptions {
-  /** Path to Antigravity brain root directory (e.g. `~/.gemini/antigravity-cli/brain`) */
+  /** Path to Antigravity brain root directory (e.g. `~/.gemini/antigravity/brain`) */
   brainDir: string;
+  /**
+   * Every brain root directory to scan and merge. Defaults to `[brainDir]`.
+   * Missing directories are skipped as long as at least one of them exists.
+   */
+  brainDirs?: readonly string[];
   /** Optional AgentNode forest for root discovery & member enrichment */
   agents?: readonly AgentNode[];
   /** Optional Git worktrees for `matchedWorktreePath` correlation */

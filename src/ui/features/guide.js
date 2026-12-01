@@ -7,16 +7,40 @@ import { state } from "../core/state.js";
 import { buildDefaultIdeCatalog, ideSourceLabel } from "./ide.js";
 import { t, tStatus } from "../i18n/index.js";
 
+let lastGuideSignature = null;
+let guideOpener = null;
+
+function computeGuideSignature(snapshot, repoCtx, repoPath, dbPath, brainDir) {
+  const ideEntries = state.detectedIdes.length > 0 ? state.detectedIdes : buildDefaultIdeCatalog();
+  const ideSig = ideEntries
+    .map((item) => `${item.id}:${item.installed ? 1 : 0}:${item.source || ""}:${item.binaryPath || ""}:${item.label || ""}`)
+    .join("|");
+  const health = (snapshot && snapshot.health) || {};
+  const healthSig = [
+    health.agy ? `${health.agy.ok}:${health.agy.source || ""}:${health.agy.error || ""}` : "",
+    repoCtx.health ? `${repoCtx.health.ok}:${repoCtx.health.source || ""}:${repoCtx.health.error || ""}` : "",
+    health.swarm ? `${health.swarm.ok}:${health.swarm.source || ""}:${health.swarm.error || ""}` : ""
+  ].join("|");
+  return `${state.lang}::${repoPath}::${dbPath}::${brainDir}::${ideSig}::${healthSig}`;
+}
+
 export function renderGuideModalContent(snapshot) {
   if (!dom.guideBody) return;
-  dom.guideBody.replaceChildren();
 
   const repoCtx = getActiveRepoContext(snapshot);
   const repoPath = repoCtx.repoPath || t("loadingRepo");
   const dbPath = (snapshot && snapshot.health && snapshot.health.agy && snapshot.health.agy.source) ||
-    (snapshot && snapshot.dbPath) || "~/.gemini/antigravity-cli/conversation_summaries.db";
+    (snapshot && snapshot.dbPath) || "~/.gemini/antigravity/conversation_summaries.db";
   const brainDir = (snapshot && snapshot.health && snapshot.health.swarm && snapshot.health.swarm.source) ||
-    (snapshot && snapshot.dbPath ? snapshot.dbPath.replace(/\/[^/]+$/, "/brain") : "~/.gemini/antigravity-cli/brain");
+    (snapshot && snapshot.dbPath ? snapshot.dbPath.replace(/\/[^/]+$/, "/brain") : "~/.gemini/antigravity/brain");
+
+  const nextSig = computeGuideSignature(snapshot, repoCtx, repoPath, dbPath, brainDir);
+  if (dom.guideBody.childNodes.length > 0 && nextSig === lastGuideSignature) {
+    return;
+  }
+
+  const prevScrollTop = dom.guideBody.scrollTop;
+  dom.guideBody.replaceChildren();
 
   // Section 1: Zero-Config Out-of-Band Monitoring
   const s1 = el("section", "guide-section");
@@ -158,11 +182,17 @@ export function renderGuideModalContent(snapshot) {
   s4.appendChild(ideListEl);
   s4.appendChild(el("div", "guide-note", t("guideIdeaNote")));
   dom.guideBody.appendChild(s4);
+  dom.guideBody.scrollTop = prevScrollTop;
+  lastGuideSignature = nextSig;
 }
 
 export function openGuideModal() {
   if (!dom.guideBackdrop) return;
+  guideOpener = document.activeElement && document.activeElement !== document.body
+    ? document.activeElement
+    : dom.guideBtn;
   state.guideOpen = true;
+  renderGuideModalContent(state.snapshot);
   dom.guideBackdrop.hidden = false;
   if (dom.guideBtn) dom.guideBtn.setAttribute("aria-expanded", "true");
   if (dom.guideCloseBtn && typeof dom.guideCloseBtn.focus === "function") dom.guideCloseBtn.focus();
@@ -174,6 +204,8 @@ export function closeGuideModal() {
   dom.guideBackdrop.hidden = true;
   if (dom.guideBtn) {
     dom.guideBtn.setAttribute("aria-expanded", "false");
-    if (typeof dom.guideBtn.focus === "function") dom.guideBtn.focus();
   }
+  const target = guideOpener && guideOpener.isConnected ? guideOpener : dom.guideBtn;
+  guideOpener = null;
+  if (target && typeof target.focus === "function") target.focus();
 }

@@ -5,8 +5,10 @@ import { normalizeFsPath, sanitizeEventKind, sanitizeStatus, shortBasename } fro
 import { buildMemberLookup, getMemberAlertBadge } from "../core/selectors.js";
 import { state } from "../core/state.js";
 import { clearGraphSelection } from "./swarm-pane.js";
+import { getEventKindLabel } from "./timeline.js";
 import { renderWorktrees } from "./worktrees.js";
 import { t, tRole, tStatus } from "../i18n/index.js";
+import { setFullscreenPane } from "../layout/fullscreen.js";
 import { applyPanelLayout, saveManualPanels } from "../layout/panels.js";
 
 export function renderInspectorStrip(snapshot, swarm) {
@@ -74,15 +76,22 @@ export function renderInspectorStrip(snapshot, swarm) {
       wtLink.type = "button";
       wtLink.title = m.matchedWorktreePath;
       wtLink.addEventListener("click", () => {
+        if (state.fullscreenPane === "graph") {
+          setFullscreenPane(null, { skipRender: true });
+        }
         state.manualPanelState.rightPane = false;
         state.manualPanelState.worktrees = false;
         saveManualPanels();
-        state.worktreeExpandOverrides.set(m.matchedWorktreePath, true);
+        const normWtPath = normalizeFsPath(m.matchedWorktreePath);
+        state.worktreeExpandOverrides.set(normWtPath, true);
         if (state.snapshot) {
           applyPanelLayout(state.snapshot);
           renderWorktrees(state.snapshot);
         }
-        const target = dom.worktreeList.querySelector(`[data-wt-path="${CSS && CSS.escape ? CSS.escape(normalizeFsPath(m.matchedWorktreePath)) : normalizeFsPath(m.matchedWorktreePath)}"]`);
+        const escapedPath = (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+          ? CSS.escape(normWtPath)
+          : normWtPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const target = dom.worktreeList.querySelector(`[data-wt-path="${escapedPath}"]`);
         if (target && typeof target.scrollIntoView === "function") {
           target.scrollIntoView({ behavior: "smooth", block: "nearest" });
         }
@@ -116,7 +125,8 @@ export function renderInspectorStrip(snapshot, swarm) {
       ident.appendChild(createRoleIconSvg(toMem ? toMem.role : "worker", edge.to, toMem ? toMem.status : "idle", 13));
     }
     ident.appendChild(el("span", "inspector-name mono", `@${edge.to}`));
-    ident.appendChild(el("span", `ev-kind kind-${sanitizeEventKind(edge.lastKind)}`, edge.lastKind));
+    const lastKind = sanitizeEventKind(edge.lastKind);
+    ident.appendChild(el("span", `ev-kind kind-${lastKind}`, getEventKindLabel(lastKind)));
     if (edge.isPeerHandoff) ident.appendChild(el("span", "inspector-chip is-warn", t("inspectorPeerHandoff")));
     ident.appendChild(
       el(

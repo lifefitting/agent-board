@@ -64,11 +64,19 @@ export function connectSse() {
   const es = new EventSource("/api/events");
   state.eventSource = es;
 
-  es.onopen = () => setConnState("connected", "stream open");
-  es.addEventListener("snapshot", handleSsePayload);
-  es.onmessage = handleSsePayload;
+  es.onopen = () => {
+    if (state.eventSource !== es) return;
+    setConnState("connected", "stream open");
+  };
+  const onSseEvent = (event) => {
+    if (state.eventSource !== es) return;
+    handleSsePayload(event);
+  };
+  es.addEventListener("snapshot", onSseEvent);
+  es.onmessage = onSseEvent;
 
   es.onerror = () => {
+    if (state.eventSource !== es) return;
     if (es.readyState === EventSource.CONNECTING) {
       setConnState("reconnecting", "retrying connection");
     } else if (es.readyState === EventSource.CLOSED) {

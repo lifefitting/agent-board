@@ -302,6 +302,7 @@
   max-width: 118px;
 }
 .ide-select:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.04); }
+.ide-select:focus-visible { outline: 2px solid var(--blue-bright); outline-offset: 1px; }
 .ide-select.is-active {
   background: #1b2840;
   color: #dbeafe;

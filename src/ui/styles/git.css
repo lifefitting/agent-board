@@ -120,6 +120,7 @@
 }
 .filter-input::placeholder { color: var(--text-faint); }
 .filter-input:focus { border-color: var(--blue-border); background: var(--bg-elevated); }
+.filter-input:focus-visible { outline: 2px solid var(--blue-bright); outline-offset: 1px; }
 
 .worktree-list {
   flex: 1 1 auto;
@@ -289,6 +290,7 @@
   opacity: 0.72;
 }
 .file-row:hover .line-input, .line-input:focus { opacity: 1; border-color: var(--border-strong); color: var(--text-primary); }
+.line-input:focus-visible { opacity: 1; outline: 2px solid var(--blue-bright); outline-offset: 1px; }
 .line-input::placeholder { color: var(--text-faint); }
 .line-input::-webkit-outer-spin-button, .line-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .line-input[type="number"] { -moz-appearance: textfield; }

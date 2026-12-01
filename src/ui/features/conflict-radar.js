@@ -3,7 +3,7 @@ import { createFullscreenToggleButton } from "../components/fullscreen-button.js
 import { createCheckRadarSvg, createExternalIconSvg } from "../components/icons.js";
 import { createPanelToggle } from "../components/panel-toggle.js";
 import { dom } from "../core/dom.js";
-import { formatPorcelainCode, sanitizeGitStatus, shortBasename } from "../core/format.js";
+import { formatPorcelainCode, normalizeFsPath, sanitizeGitStatus, shortBasename } from "../core/format.js";
 import { getActiveRepoContext, isNonGitFilesMode, isPanelCollapsed } from "../core/selectors.js";
 import { state } from "../core/state.js";
 import { getCurrentOpenLabel, ideDisplayName, openInIde } from "./ide.js";
@@ -135,7 +135,8 @@ export function buildConflictLookup(conflicts) {
     if (Array.isArray(alert.worktrees)) {
       for (const ref of alert.worktrees) {
         if (!ref || !ref.worktreePath) continue;
-        byWorktreePath.set(ref.worktreePath, (byWorktreePath.get(ref.worktreePath) || 0) + 1);
+        const normPath = normalizeFsPath(ref.worktreePath);
+        byWorktreePath.set(normPath, (byWorktreePath.get(normPath) || 0) + 1);
       }
     }
   }

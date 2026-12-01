@@ -1,6 +1,14 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -445,5 +453,179 @@ describe("AgyCollector (real temporary WAL SQLite database)", () => {
     expect(badSchemaResult.health.ok).toBe(false);
     expect(badSchemaResult.health.error).toContain("conversation_summaries");
     expect(badSchemaResult.data).toEqual([]);
+  });
+
+  test("merges several data-directory DBs into one forest, skipping missing ones and keeping the newest duplicate", async () => {
+    const dir = createTempDir("agent-board-agy-multi-");
+    const now = Date.parse("2026-11-28T16:00:00.000Z");
+    const insert = `INSERT INTO conversation_summaries (
+        conversation_id, title, step_count, last_modified_time, status,
+        agent_name, parent_conversation_id, nesting_depth
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
+
+    const appDbPath = join(dir, "app.db");
+    const ideDbPath = join(dir, "ide.db");
+    const missingDbPath = join(dir, "never-created.db");
+
+    const appDb = createAgyWalDatabase(appDbPath);
+    appDb.run(insert, "app-root", "App Swarm", 3, formatAgyUtc(now - 120_000), "CASCADE_RUN_STATUS_RUNNING", "", "", 0);
+    // Stale copy of a conversation that also lives (newer) in the IDE DB
+    appDb.run(insert, "shared-root", "Stale Copy", 1, formatAgyUtc(now - 600_000), "CASCADE_RUN_STATUS_IDLE", "", "", 0);
+
+    const ideDb = createAgyWalDatabase(ideDbPath);
+    ideDb.run(insert, "shared-root", "Fresh Copy", 9, formatAgyUtc(now - 30_000), "CASCADE_RUN_STATUS_RUNNING", "", "", 0);
+    ideDb.run(insert, "ide-worker", "", 2, formatAgyUtc(now - 20_000), "CASCADE_RUN_STATUS_RUNNING", "builder", "shared-root", 1);
+
+    try {
+      const result = await new AgyCollector({
+        dbPath: appDbPath,
+        dbPaths: [appDbPath, ideDbPath, missingDbPath],
+        lookbackHours: 24,
+        nowMs: () => now,
+      }).collect();
+
+      // The missing candidate is not an error and is not listed as a source
+      expect(result.health).toEqual({
+        ok: true,
+        source: `${appDbPath}, ${ideDbPath}`,
+      });
+      expect(result.data.map((a) => a.id)).toEqual(["shared-root", "app-root"]);
+      expect(result.data[0]).toMatchObject({
+        title: "Fresh Copy",
+        stepCount: 9,
+        role: "coordinator",
+      });
+      expect(result.data[0]!.children.map((c) => c.id)).toEqual(["ide-worker"]);
+    } finally {
+      appDb.close();
+      ideDb.close();
+    }
+  });
+
+  test("keeps data from readable DBs and reports the unreadable one by path", async () => {
+    const dir = createTempDir("agent-board-agy-partial-");
+    const now = Date.parse("2026-11-28T16:00:00.000Z");
+
+    const goodDbPath = join(dir, "good.db");
+    const goodDb = createAgyWalDatabase(goodDbPath);
+    goodDb.run(
+      `INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, status)
+       VALUES (?, ?, ?, ?)`,
+      "good-root",
+      "Readable",
+      formatAgyUtc(now - 60_000),
+      "CASCADE_RUN_STATUS_IDLE",
+    );
+
+    const badDbPath = join(dir, "bad.db");
+    const badDb = new Database(badDbPath, { create: true, readwrite: true });
+    badDb.exec("CREATE TABLE unrelated (id TEXT);");
+    badDb.close();
+
+    try {
+      const result = await new AgyCollector({
+        dbPath: goodDbPath,
+        dbPaths: [goodDbPath, badDbPath],
+        lookbackHours: 24,
+        nowMs: () => now,
+      }).collect();
+
+      expect(result.data.map((a) => a.id)).toEqual(["good-root"]);
+      expect(result.health.ok).toBe(false);
+      expect(result.health.source).toBe(`${goodDbPath}, ${badDbPath}`);
+      expect(result.health.error).toContain(`${badDbPath}: `);
+      expect(result.health.error).toContain("conversation_summaries");
+      expect(result.health.error).not.toContain(`${goodDbPath}: `);
+    } finally {
+      goodDb.close();
+    }
+  });
+
+  test("allows immutable fallback for 0-byte -wal without -shm, but rejects non-empty -wal without -shm", async () => {
+    const dir = createTempDir("agent-board-agy-wal-guard-");
+    const dbPath = join(dir, "conversation_summaries.db");
+    const now = Date.parse("2026-11-28T16:00:00.000Z");
+
+    const db = createAgyWalDatabase(dbPath);
+    db.run(
+      `INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, status)
+       VALUES (?, ?, ?, ?)`,
+      "wal-root",
+      "Checkpointed",
+      formatAgyUtc(now - 60_000),
+      "CASCADE_RUN_STATUS_IDLE",
+    );
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    db.close();
+    if (existsSync(`${dbPath}-shm`)) unlinkSync(`${dbPath}-shm`);
+
+    const setMode = (mode: string) => {
+      const res = Bun.spawnSync(["chmod", mode, dir], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode).toBe(0);
+    };
+
+    // 1. 0-byte -wal with missing -shm in read-only dir (forces SQLITE_CANTOPEN on plain open):
+    //    safe to read via immutable=1 without creating -shm
+    writeFileSync(`${dbPath}-wal`, "");
+    expect(statSync(`${dbPath}-wal`).size).toBe(0);
+    const collector = new AgyCollector({
+      dbPath,
+      busyTimeoutMs: 1000,
+      lookbackHours: 24,
+      nowMs: () => now,
+    });
+    setMode("555");
+    try {
+      const emptyWalRes = await collector.collect();
+      expect(emptyWalRes.health.ok).toBe(true);
+      expect(emptyWalRes.data.map((n) => n.id)).toEqual(["wal-root"]);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+      // 2. Non-empty -wal with missing -shm: MUST NOT silently return stale immutable=1 data as ok
+      setMode("755");
+      writeFileSync(`${dbPath}-wal`, "uncheckpointed-wal-bytes");
+      expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
+      setMode("555");
+      const staleWalRes = await collector.collect();
+      expect(staleWalRes.health.ok).toBe(false);
+      expect(staleWalRes.data).toEqual([]);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
+    } finally {
+      setMode("755");
+    }
+  });
+
+  test("returns rows when conversation_summaries omits optional last_modified_time column", async () => {
+    const dir = createTempDir("agent-board-agy-no-lmt-");
+    const dbPath = join(dir, "minimal.db");
+
+    const db = new Database(dbPath, { create: true, readwrite: true });
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    db.run(
+      "INSERT INTO conversation_summaries (conversation_id, title, status) VALUES (?, ?, ?)",
+      "minimal-1",
+      "Minimal Row",
+      "CASCADE_RUN_STATUS_RUNNING",
+    );
+    db.close();
+
+    const result = await new AgyCollector({ dbPath }).collect();
+    expect(result.health.ok).toBe(true);
+    expect(result.data).toHaveLength(1);
+    expect(result.data[0]).toMatchObject({
+      id: "minimal-1",
+      name: "Minimal Row",
+      status: "working",
+    });
   });
 });

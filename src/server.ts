@@ -26,6 +26,8 @@ import {
 
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 const IDE_STARTUP_CHECK_MS = 200;
+export const MAX_OPEN_BODY_BYTES = 16 * 1024;
+export const MAX_SSE_CLIENTS = 64;
 
 const textEncoder = new TextEncoder();
 const SSE_HEARTBEAT_FRAME = textEncoder.encode(": keep-alive\n\n");
@@ -103,6 +105,8 @@ export interface CreateBoardServerOptions {
   ui?: UiBundle;
   spawnIde?: (command: string[]) => Promise<void> | void;
   detectIdes?: () => DetectedIdesResponse;
+  /** Maximum concurrent SSE clients before returning 503 (default: MAX_SSE_CLIENTS = 64) */
+  maxSseClients?: number;
 }
 
 export interface BoardServerHandle {
@@ -248,8 +252,7 @@ function findExecutableInPath(
   if (!pathEnv || pathEnv.trim().length === 0) {
     return null;
   }
-  const delimiter = process.platform === "win32" ? ";" : ":";
-  for (const rawEntry of pathEnv.split(delimiter)) {
+  for (const rawEntry of pathEnv.split(":")) {
     const dir = rawEntry.trim();
     if (dir.length === 0) {
       continue;
@@ -272,7 +275,7 @@ export function detectInstalledIdes(
   const env = options?.env ?? process.env;
   const home = options?.home ?? homedir();
   const exists = options?.exists ?? defaultExecutableExists;
-  const pathEnv = env.PATH ?? env.Path;
+  const pathEnv = env.PATH;
 
   const ides: DetectedIde[] = IDE_DEFINITIONS.map((def) => {
     const pathBin = findExecutableInPath(def.pathCommand, pathEnv, exists);
@@ -717,11 +720,32 @@ export function validateOpenFileRequest(
     canonicalProjectRoot = autoRoot;
   }
 
-  // Rule 7: Construct argv-only IDE command(s) using detected binaryPath if available
-  const resolvedBinaryPath =
-    options.binaryPath !== undefined
-      ? (options.binaryPath ?? undefined)
-      : (options.resolveBinaryPath?.(ide) ?? undefined);
+  // Rule 7: Construct argv-only IDE command(s) using detected binaryPath if available.
+  // When `resolveBinaryPath` (or explicit `binaryPath`) is supplied, reject uninstalled IDEs
+  // rather than falling back to bare default binary names (e.g. macOS /usr/bin/xed CLT stub).
+  let resolvedBinaryPath: string | undefined;
+  if (options.binaryPath !== undefined) {
+    if (options.binaryPath === null || options.binaryPath.trim().length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_IDE",
+        error: `IDE "${ide}" is not installed on this machine`,
+      };
+    }
+    resolvedBinaryPath = options.binaryPath;
+  } else if (options.resolveBinaryPath !== undefined) {
+    const detectedBin = options.resolveBinaryPath(ide);
+    if (!detectedBin || detectedBin.trim().length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_IDE",
+        error: `IDE "${ide}" is not installed on this machine`,
+      };
+    }
+    resolvedBinaryPath = detectedBin;
+  }
   const commands = buildIdeCommands(
     ide,
     canonicalTarget,
@@ -830,9 +854,185 @@ function formatSseSnapshotFrame(snapshot: BoardSnapshot): Uint8Array {
   );
 }
 
+function normalizeHostName(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  return trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+}
+
+function parseHostHeader(
+  raw: string,
+): { hostname: string; port: string | null } | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[\s/@?#\\]/.test(trimmed)) {
+    return null;
+  }
+
+  let explicitPort: string | null = null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx < 0) return null;
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!/^:\d+$/.test(rest)) return null;
+      explicitPort = rest.slice(1);
+    }
+  } else {
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx >= 0) {
+      const portPart = trimmed.slice(colonIdx + 1);
+      if (!/^\d+$/.test(portPart)) return null;
+      explicitPort = portPart;
+    }
+  }
+
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return null;
+    }
+    return {
+      hostname: normalizeHostName(parsed.hostname),
+      port: explicitPort,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedRequestHost(
+  req: Request,
+  allowedHosts: ReadonlySet<string>,
+  serverPort: number,
+): boolean {
+  const hostHeader = req.headers.get("host");
+  if (hostHeader === null) {
+    return false;
+  }
+  const parsed = parseHostHeader(hostHeader);
+  if (!parsed) {
+    return false;
+  }
+  if (!allowedHosts.has(parsed.hostname)) {
+    return false;
+  }
+  if (parsed.port !== null && parsed.port !== String(serverPort)) {
+    return false;
+  }
+  return true;
+}
+
+function isAllowedApiOriginAndFetchSite(
+  req: Request,
+  reqUrl: URL,
+  allowedHosts: ReadonlySet<string>,
+  serverPort: number,
+): boolean {
+  const secFetchSite = req.headers.get("sec-fetch-site");
+  if (
+    secFetchSite !== null &&
+    secFetchSite.trim().toLowerCase() === "cross-site"
+  ) {
+    return false;
+  }
+
+  const originHeader = req.headers.get("origin");
+  if (originHeader === null) {
+    return true;
+  }
+
+  const trimmedOrigin = originHeader.trim();
+  if (trimmedOrigin.length === 0 || trimmedOrigin.toLowerCase() === "null") {
+    return false;
+  }
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(trimmedOrigin);
+  } catch {
+    return false;
+  }
+
+  if (
+    parsedOrigin.origin === "null" ||
+    parsedOrigin.origin !== trimmedOrigin.toLowerCase()
+  ) {
+    return false;
+  }
+  if (parsedOrigin.protocol !== reqUrl.protocol) {
+    return false;
+  }
+  if (!allowedHosts.has(normalizeHostName(parsedOrigin.hostname))) {
+    return false;
+  }
+  const originPort =
+    parsedOrigin.port || (parsedOrigin.protocol === "https:" ? "443" : "80");
+  if (originPort !== String(serverPort)) {
+    return false;
+  }
+  return true;
+}
+
+async function readRequestTextWithLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; tooLarge: true }> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const declared = Number(contentLengthHeader.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+
+  if (!req.body) {
+    const text = await req.text();
+    if (textEncoder.encode(text).byteLength > maxBytes) {
+      return { ok: false, tooLarge: true };
+    }
+    return { ok: true, text };
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, tooLarge: true };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(combined) };
+}
+
 export function getAllowedRoots(
   repoPath: string,
   snapshot: BoardSnapshot | null,
+  options?: { repoExplicit?: boolean },
 ): string[] {
   const roots = new Set<string>();
   const addRoot = (candidate: string | undefined | null): void => {
@@ -841,7 +1041,9 @@ export function getAllowedRoots(
     }
   };
 
-  addRoot(repoPath);
+  if (!snapshot || !snapshot.repoAutoDetected || options?.repoExplicit === true) {
+    addRoot(repoPath);
+  }
   if (snapshot) {
     addRoot(snapshot.repoPath);
     for (const worktree of snapshot.worktrees) {
@@ -871,11 +1073,23 @@ export function createBoardServer(
   const ui = options?.ui ?? NO_UI_BUNDLE;
   const spawnIde = options?.spawnIde ?? defaultSpawnIde;
   const detectIdes = options?.detectIdes ?? (() => detectInstalledIdes());
+  const maxSseClients =
+    options?.maxSseClients !== undefined &&
+    Number.isSafeInteger(options.maxSseClients) &&
+    options.maxSseClients > 0
+      ? options.maxSseClients
+      : MAX_SSE_CLIENTS;
 
   let latestSnapshot: BoardSnapshot | null = null;
   let latestCollectedAtMs = 0;
   let inFlightRefresh: Promise<BoardSnapshot> | null = null;
   let stopped = false;
+
+  const allowedHosts = new Set<string>(["127.0.0.1", "localhost", "::1"]);
+  const normalizedConfigHost = normalizeHostName(config.host);
+  if (normalizedConfigHost.length > 0) {
+    allowedHosts.add(normalizedConfigHost);
+  }
 
   const clients = new Set<SseClient>();
 
@@ -994,12 +1208,21 @@ export function createBoardServer(
   }
 
   async function refreshNow(): Promise<BoardSnapshot> {
+    if (stopped) {
+      if (latestSnapshot !== null) {
+        return latestSnapshot;
+      }
+      throw new Error("Server is stopped");
+    }
     if (inFlightRefresh === null) {
       return runCoalescedCollect();
     }
     await inFlightRefresh.catch(() => undefined);
-    if (stopped && latestSnapshot !== null) {
-      return latestSnapshot;
+    if (stopped) {
+      if (latestSnapshot !== null) {
+        return latestSnapshot;
+      }
+      throw new Error("Server is stopped");
     }
     return runCoalescedCollect();
   }
@@ -1007,6 +1230,12 @@ export function createBoardServer(
   function handleSseStream(req: Request): Response {
     if (stopped) {
       return jsonResponse({ ok: false, error: "Server is shutting down" }, 503);
+    }
+    if (clients.size >= maxSseClients) {
+      return jsonResponse(
+        { ok: false, error: "Too many concurrent SSE clients" },
+        503,
+      );
     }
 
     let closed = false;
@@ -1035,6 +1264,12 @@ export function createBoardServer(
           lastSentHash: null,
           send(chunk: Uint8Array): boolean {
             if (closed) {
+              return false;
+            }
+            if (
+              typeof controller.desiredSize === "number" &&
+              controller.desiredSize <= 0
+            ) {
               return false;
             }
             try {
@@ -1096,9 +1331,47 @@ export function createBoardServer(
   }
 
   async function handleOpenFile(req: Request): Promise<Response> {
+    const contentType = req.headers.get("content-type") ?? "";
+    const mediaType = (contentType.split(";", 1)[0] ?? "").trim().toLowerCase();
+    if (mediaType !== "application/json") {
+      return jsonResponse<OpenFileErrorResponse>(
+        {
+          ok: false,
+          code: "INVALID_JSON",
+          error: "Content-Type must be application/json",
+        },
+        415,
+      );
+    }
+
+    let rawBody: string;
+    try {
+      const bodyResult = await readRequestTextWithLimit(req, MAX_OPEN_BODY_BYTES);
+      if (!bodyResult.ok) {
+        return jsonResponse<OpenFileErrorResponse>(
+          {
+            ok: false,
+            code: "INVALID_JSON",
+            error: "Request body too large",
+          },
+          413,
+        );
+      }
+      rawBody = bodyResult.text;
+    } catch {
+      return jsonResponse<OpenFileErrorResponse>(
+        {
+          ok: false,
+          code: "INVALID_JSON",
+          error: "Request body must be valid JSON",
+        },
+        400,
+      );
+    }
+
     let payload: unknown;
     try {
-      payload = await req.json();
+      payload = JSON.parse(rawBody);
     } catch {
       return jsonResponse<OpenFileErrorResponse>(
         {
@@ -1118,7 +1391,9 @@ export function createBoardServer(
       // Fall back to config.repoPath if collector fails
     }
 
-    const allowedRoots = getAllowedRoots(config.repoPath, latestSnapshot);
+    const allowedRoots = getAllowedRoots(config.repoPath, latestSnapshot, {
+      repoExplicit: config.repoExplicit,
+    });
     const effectiveRepoPath =
       latestSnapshot?.repoPath && latestSnapshot.repoPath.trim().length > 0
         ? latestSnapshot.repoPath
@@ -1175,14 +1450,27 @@ export function createBoardServer(
     );
   }
 
-  const server = Bun.serve({
+  const server: BunServer = Bun.serve({
     hostname: config.host,
     port: config.port,
     // Disable Bun's 10s idle timeout so long-lived SSE connections stay open.
     idleTimeout: 0,
-    async fetch(req: Request): Promise<Response> {
-      const pathname = new URL(req.url).pathname;
+    async fetch(req: Request, bunServer: BunServer): Promise<Response> {
+      const reqUrl = new URL(req.url);
+      const pathname = reqUrl.pathname;
       const method = req.method.toUpperCase();
+      const boundPort = bunServer?.port ?? server.port;
+
+      if (!isAllowedRequestHost(req, allowedHosts, boundPort)) {
+        return jsonResponse({ ok: false, error: "Forbidden host" }, 403);
+      }
+
+      if (
+        pathname.startsWith("/api/") &&
+        !isAllowedApiOriginAndFetchSite(req, reqUrl, allowedHosts, boundPort)
+      ) {
+        return jsonResponse({ ok: false, error: "Forbidden origin" }, 403);
+      }
 
       if (pathname === "/") {
         if (method !== "GET") {
@@ -1360,7 +1648,7 @@ function startCli(ui: UiBundle): void {
     [
       `agent-board listening on ${handle.url}`,
       repoLine,
-      `  db:   ${config.dbPath}`,
+      `  db:   ${(config.dbPaths ?? [config.dbPath]).join("\n        ")}`,
       `  poll: ${config.pollIntervalMs}ms | heartbeat: ${config.sseHeartbeatMs}ms`,
     ].join("\n") + "\n",
   );

@@ -8,13 +8,21 @@ import { state } from "../core/state.js";
 import { selectGraphNode } from "./swarm-pane.js";
 import { closeEventDetail, copyEventText, focusEventInGraph, getEventKindLabel, selectTimelineEvent } from "./timeline.js";
 import { t } from "../i18n/index.js";
-import { toggleFullscreenPane } from "../layout/fullscreen.js";
+import { setFullscreenPane, toggleFullscreenPane } from "../layout/fullscreen.js";
 
 export function renderEventDetailPane(swarm, orderedEvents) {
+  const prevBody = dom.eventDetailPane.querySelector(".event-detail-body");
+  const prevSeq = dom.eventDetailPane.getAttribute("data-detail-seq");
+  const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
+
   dom.eventDetailPane.replaceChildren();
   const allEvents = Array.isArray(swarm.events) ? swarm.events : [];
 
   if (state.selectedEventSeq === null) {
+    if (state.fullscreenPane === "detail") {
+      setFullscreenPane(null, { skipRender: true });
+    }
+    dom.eventDetailPane.removeAttribute("data-detail-seq");
     dom.eventDetailPane.hidden = true;
     dom.timelineBody.classList.remove("has-detail");
     return;
@@ -23,10 +31,16 @@ export function renderEventDetailPane(swarm, orderedEvents) {
   const ev = allEvents.find((x) => x && x.seq === state.selectedEventSeq) || null;
   if (!ev) {
     state.selectedEventSeq = null;
+    if (state.fullscreenPane === "detail") {
+      setFullscreenPane(null, { skipRender: true });
+    }
+    dom.eventDetailPane.removeAttribute("data-detail-seq");
     dom.eventDetailPane.hidden = true;
     dom.timelineBody.classList.remove("has-detail");
     return;
   }
+
+  dom.eventDetailPane.setAttribute("data-detail-seq", String(ev.seq));
 
   dom.eventDetailPane.hidden = false;
   dom.timelineBody.classList.add("has-detail");
@@ -151,4 +165,7 @@ export function renderEventDetailPane(swarm, orderedEvents) {
     : (ev.summary || t("emptyMessage"));
   const bodyPre = el("pre", "event-detail-body", fullText);
   dom.eventDetailPane.appendChild(bodyPre);
+  if (prevSeq === String(ev.seq) && prevScrollTop > 0) {
+    bodyPre.scrollTop = prevScrollTop;
+  }
 }

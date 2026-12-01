@@ -56,7 +56,7 @@ body.is-resizing-right-pane {
   border-right: none;
   background: var(--bg-surface);
 }
-.swarm-pane.is-tree-fullscreen .tree-view.is-collapsed .sidebar-summary-bar { display: flex; }
+.swarm-pane.is-tree-fullscreen .tree-view.is-collapsed .sidebar-summary-bar:not([hidden]) { display: flex; }
 .swarm-pane.is-tree-fullscreen .tree-view.is-collapsed .sidebar-body { display: block; }
 .swarm-pane.is-tree-fullscreen #toggle-graph-panel { display: none; }
 

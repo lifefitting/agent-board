@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -56,6 +56,17 @@ function toNumber(value: unknown): number {
 function formatErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+function isWalAbsentOrEmpty(walPath: string): boolean {
+  if (!existsSync(walPath)) {
+    return true;
+  }
+  try {
+    return statSync(walPath).size === 0;
+  } catch {
+    return false;
+  }
 }
 
 function isCantOpenSqliteError(error: unknown): boolean {
@@ -444,13 +455,16 @@ function buildSelectQuery(
  */
 export class AgyCollector implements AgentCollector {
   readonly name = "agy";
-  private readonly dbPath: string;
+  private readonly dbPaths: readonly string[];
   private readonly busyTimeoutMs: number;
   private readonly lookbackHours: number;
   private readonly nowMs: () => number;
 
   constructor(options: AgyCollectorOptions) {
-    this.dbPath = options.dbPath;
+    this.dbPaths =
+      options.dbPaths !== undefined && options.dbPaths.length > 0
+        ? Array.from(new Set(options.dbPaths))
+        : [options.dbPath];
     this.busyTimeoutMs =
       options.busyTimeoutMs !== undefined &&
       Number.isFinite(options.busyTimeoutMs) &&
@@ -467,14 +481,15 @@ export class AgyCollector implements AgentCollector {
   }
 
   private queryRowsOnce(
+    dbPath: string,
     cutoffMs: number,
     immutableReadOnly = false,
-  ): RawConversationSummaryRow[] {
+  ): { rows: RawConversationSummaryRow[]; hasLastModifiedTime: boolean } {
     let db: Database | null = null;
     try {
       const target = immutableReadOnly
-        ? `${pathToFileURL(resolve(this.dbPath)).href}?mode=ro&immutable=1`
-        : this.dbPath;
+        ? `${pathToFileURL(resolve(dbPath)).href}?mode=ro&immutable=1`
+        : dbPath;
       db = new Database(target, { readonly: true });
       db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMs};`);
 
@@ -512,16 +527,23 @@ export class AgyCollector implements AgentCollector {
       }
 
       const sql = buildSelectQuery(summaryColumns, hasUsableParentsTable);
-      if (summaryColumns.has("last_modified_time")) {
+      const hasLastModifiedTime = summaryColumns.has("last_modified_time");
+      if (hasLastModifiedTime) {
         const sqlCutoffIso = new Date(
           cutoffMs - SQL_LOOKBACK_SLACK_MS,
         ).toISOString();
-        return db
-          .query<RawConversationSummaryRow, [string]>(sql)
-          .all(sqlCutoffIso);
+        return {
+          rows: db
+            .query<RawConversationSummaryRow, [string]>(sql)
+            .all(sqlCutoffIso),
+          hasLastModifiedTime: true,
+        };
       }
 
-      return db.query<RawConversationSummaryRow, []>(sql).all();
+      return {
+        rows: db.query<RawConversationSummaryRow, []>(sql).all(),
+        hasLastModifiedTime: false,
+      };
     } finally {
       if (db !== null) {
         try {
@@ -533,41 +555,32 @@ export class AgyCollector implements AgentCollector {
     }
   }
 
-  async collect(): Promise<CollectorOutput<AgentNode[]>> {
-    if (!existsSync(this.dbPath)) {
-      return {
-        data: [],
-        health: {
-          ok: false,
-          source: this.dbPath,
-          error: `Database file not found: ${this.dbPath}`,
-        },
-      };
-    }
-
-    const cutoffMs = this.nowMs() - this.lookbackHours * 3_600_000;
+  /** Reads one DB with the transient-retry and closed-WAL fallbacks; throws on failure. */
+  private async queryRows(
+    dbPath: string,
+    cutoffMs: number,
+  ): Promise<{ rows: RawConversationSummaryRow[]; hasLastModifiedTime: boolean }> {
     let lastError: unknown = null;
-    let rawRows: RawConversationSummaryRow[] | null = null;
+    const shmPath = `${dbPath}-shm`;
+    const walPath = `${dbPath}-wal`;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        rawRows = this.queryRowsOnce(cutoffMs, false);
-        break;
+        return this.queryRowsOnce(dbPath, cutoffMs, false);
       } catch (error) {
         lastError = error;
 
-        // A checkpointed/closed WAL-mode DB without -shm/-wal cannot be opened
-        // via plain readonly mode because SQLite refuses to create -shm.
-        // Fall back strictly read-only via ?mode=ro&immutable=1 without writing
-        // or creating any sidecar files.
+        // A checkpointed/closed WAL-mode DB without -shm (and absent or empty
+        // -wal) cannot be opened via plain readonly mode because SQLite refuses
+        // to create -shm. Fall back strictly read-only via ?mode=ro&immutable=1
+        // without writing or creating any sidecar files — never bypass a non-empty -wal.
         if (
           isCantOpenSqliteError(error) &&
-          !existsSync(`${this.dbPath}-shm`) &&
-          !existsSync(`${this.dbPath}-wal`)
+          !existsSync(shmPath) &&
+          isWalAbsentOrEmpty(walPath)
         ) {
           try {
-            rawRows = this.queryRowsOnce(cutoffMs, true);
-            break;
+            return this.queryRowsOnce(dbPath, cutoffMs, true);
           } catch (immutableError) {
             lastError = immutableError;
             break;
@@ -581,11 +594,11 @@ export class AgyCollector implements AgentCollector {
 
         if (
           isCantOpenSqliteError(error) &&
-          !existsSync(`${this.dbPath}-shm`)
+          !existsSync(shmPath) &&
+          isWalAbsentOrEmpty(walPath)
         ) {
           try {
-            rawRows = this.queryRowsOnce(cutoffMs, true);
-            break;
+            return this.queryRowsOnce(dbPath, cutoffMs, true);
           } catch (immutableError) {
             lastError = immutableError;
           }
@@ -594,31 +607,62 @@ export class AgyCollector implements AgentCollector {
       }
     }
 
-    if (rawRows !== null) {
-      const filteredRows = rawRows.filter((row) => {
-        const rawTs = (row.last_modified_time ?? "").trim();
-        if (rawTs.length === 0) return false;
-        const { updatedAtMs } = parseUtcTimestamp(rawTs);
-        return updatedAtMs >= cutoffMs;
-      });
+    throw lastError;
+  }
 
-      const forest = buildAgentForest(filteredRows);
+  async collect(): Promise<CollectorOutput<AgentNode[]>> {
+    // Antigravity writes to a different data directory per launch mode, so a
+    // candidate DB that does not exist is normal as long as another one does.
+    const presentDbPaths = this.dbPaths.filter((dbPath) => existsSync(dbPath));
+    if (presentDbPaths.length === 0) {
+      const searched = this.dbPaths.join(", ");
       return {
-        data: forest,
+        data: [],
         health: {
-          ok: true,
-          source: this.dbPath,
+          ok: false,
+          source: searched,
+          error: `Database file not found: ${searched}`,
         },
       };
     }
 
+    const cutoffMs = this.nowMs() - this.lookbackHours * 3_600_000;
+    const filteredRows: RawConversationSummaryRow[] = [];
+    const failures: string[] = [];
+
+    for (const dbPath of presentDbPaths) {
+      try {
+        const result = await this.queryRows(dbPath, cutoffMs);
+        if (result.hasLastModifiedTime) {
+          for (const row of result.rows) {
+            const rawTs = (row.last_modified_time ?? "").trim();
+            if (rawTs.length === 0) continue;
+            const { updatedAtMs } = parseUtcTimestamp(rawTs);
+            if (updatedAtMs >= cutoffMs) {
+              filteredRows.push(row);
+            }
+          }
+        } else {
+          for (const row of result.rows) {
+            filteredRows.push(row);
+          }
+        }
+      } catch (error) {
+        const message = formatErrorMessage(error);
+        failures.push(
+          presentDbPaths.length > 1 ? `${dbPath}: ${message}` : message,
+        );
+      }
+    }
+
+    // A conversation present in several DBs keeps its most recently modified row.
+    const source = presentDbPaths.join(", ");
     return {
-      data: [],
-      health: {
-        ok: false,
-        source: this.dbPath,
-        error: formatErrorMessage(lastError),
-      },
+      data: buildAgentForest(filteredRows),
+      health:
+        failures.length === 0
+          ? { ok: true, source }
+          : { ok: false, source, error: failures.join("; ") },
     };
   }
 }

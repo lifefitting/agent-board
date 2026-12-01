@@ -33,6 +33,8 @@ agent-board is a local, read-only dashboard for Antigravity (`agy`) `/swarm` ses
 
 Repositories are discovered from the active swarms, so the board needs no configuration. A directory that is not a Git repository falls back to a list of recently changed files.
 
+Antigravity keeps its database and brain files under a different `~/.gemini/` directory depending on how it was launched: `antigravity` (App and unified 2.6.0+), `antigravity-ide` (IDE mode), or `antigravity-cli` (standalone CLI). By default the board reads every one that exists and merges them; a conversation or swarm found in more than one keeps its most recent copy. `--db` / `--brain-dir` narrow this to a single location.
+
 ### Polling is demand-driven
 
 The server collects once at startup. After that the poll timer runs **only while at least one browser is connected**, so an unwatched board spawns no `git` processes and reads no files. When a request arrives after an idle period (`/api/snapshot`, `/api/open`, or a new SSE connection), the server collects again first if the cached snapshot is older than one poll interval.

@@ -101,14 +101,26 @@ describe("fullscreen toggle button", () => {
 });
 
 describe("panel toggle", () => {
-  test("reflects collapsed state in glyph and aria-expanded", () => {
+  test("reflects collapsed state in glyph, aria-expanded, aria-label, and title", () => {
     const btn = createPanelToggle({ id: "x-toggle", collapsed: false, onToggle() {} });
     expect(btn.className).toBe("panel-toggle-btn");
     expect(btn.type).toBe("button");
     expect([btn.textContent, btn.getAttribute("aria-expanded")]).toEqual(["▾", "true"]);
+    expect(btn.getAttribute("aria-label")).toBe(I18N.en.panelCollapse);
+    expect(btn.title).toBe(I18N.en.panelCollapse);
 
     syncPanelToggle(btn, true);
     expect([btn.textContent, btn.getAttribute("aria-expanded")]).toEqual(["▸", "false"]);
+    expect(btn.getAttribute("aria-label")).toBe(I18N.en.panelExpand);
+    expect(btn.title).toBe(I18N.en.panelExpand);
+
+    app.click('.lang-btn[data-lang="zh"]');
+    syncPanelToggle(btn, false);
+    expect(btn.getAttribute("aria-label")).toBe(I18N.zh.panelCollapse);
+    expect(btn.title).toBe(I18N.zh.panelCollapse);
+    syncPanelToggle(btn, true);
+    expect(btn.getAttribute("aria-label")).toBe(I18N.zh.panelExpand);
+    expect(btn.title).toBe(I18N.zh.panelExpand);
   });
 
   test("clicking calls onToggle; a missing button is ignored", () => {

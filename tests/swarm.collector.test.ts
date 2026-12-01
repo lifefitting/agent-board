@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -84,6 +85,14 @@ describe("extractLeadingMentions", () => {
         roster,
       ),
     ).toEqual(["architect"]);
+
+    // Mentions attached to file extensions or path segments must NOT match
+    expect(
+      extractLeadingMentions("@architect.ts has a syntax error", roster),
+    ).toEqual([]);
+    expect(
+      extractLeadingMentions("@architect/foo was updated", roster),
+    ).toEqual([]);
   });
 });
 
@@ -241,6 +250,31 @@ describe("parseBoardEventLine", () => {
     expect(parsedCustom!.detail).toBeDefined();
     expect(parsedCustom!.detail!.length).toBeLessThanOrEqual(25);
     expect(parsedCustom!.detail!.endsWith("…")).toBe(true);
+
+    // Leading path-like tokens (@architect.ts / @architect/foo) must NOT strip summary or emit targets
+    const fileTokenLine = JSON.stringify({
+      seq: 33,
+      agent: "verifier",
+      time: "2026-11-29 13:05:00",
+      text: "@architect.ts needs a fix",
+    });
+    expect(parseBoardEventLine(fileTokenLine, roster)).toMatchObject({
+      targets: [],
+      kind: "broadcast",
+      summary: "@architect.ts needs a fix",
+    });
+
+    const slashTokenLine = JSON.stringify({
+      seq: 34,
+      agent: "verifier",
+      time: "2026-11-29 13:05:05",
+      text: "@architect/foo updated",
+    });
+    expect(parseBoardEventLine(slashTokenLine, roster)).toMatchObject({
+      targets: [],
+      kind: "broadcast",
+      summary: "@architect/foo updated",
+    });
   });
 });
 
@@ -774,6 +808,173 @@ describe("LocalSwarmCollector & snapshot hash v0.1/v0.2 behavior", () => {
     }).collect();
     expect(emptyResult.health.ok).toBe(true);
     expect(emptyResult.data).toEqual([]);
+  });
+
+  test("merges several brain directories, skipping missing ones and keeping the most recently active duplicate", async () => {
+    const baseDir = createTempDir("agent-board-swarm-multi-");
+    const now = Date.parse("2026-11-29T12:30:00.000Z");
+    const appBrain = join(baseDir, "antigravity", "brain");
+    const ideBrain = join(baseDir, "antigravity-ide", "brain");
+    const missingBrain = join(baseDir, "antigravity-cli", "brain");
+
+    // Writes a minimal swarm whose only activity signal is `activityMs`
+    const seedSwarm = (
+      brainDir: string,
+      rootId: string,
+      title: string,
+      activityMs: number,
+    ): void => {
+      const swarmDir = join(brainDir, rootId, ".system_generated", "swarm");
+      mkdirSync(swarmDir, { recursive: true });
+      const files = {
+        "swarm.json": { swarm_id: `swarm-${rootId}`, created_at: new Date(activityMs).toISOString() },
+        "members.json": { title, members: { coordinator: { role: "coordinator", wake_mode: "working" } } },
+      };
+      for (const [fileName, content] of Object.entries(files)) {
+        const filePath = join(swarmDir, fileName);
+        writeFileSync(filePath, JSON.stringify(content));
+        utimesSync(filePath, activityMs / 1000, activityMs / 1000);
+      }
+    };
+
+    seedSwarm(appBrain, "root-app", "App Swarm", now - 120_000);
+    // Same root conversation in both directories (e.g. after an IDE data migration)
+    seedSwarm(appBrain, "root-shared", "Stale Copy", now - 3_600_000);
+    seedSwarm(ideBrain, "root-shared", "Fresh Copy", now - 60_000);
+
+    const result = await new LocalSwarmCollector({
+      brainDir: appBrain,
+      brainDirs: [appBrain, ideBrain, missingBrain],
+      lookbackHours: 24,
+      nowMs: () => now,
+    }).collect();
+
+    // The missing candidate is not an error and is not listed as a source
+    expect(result.health).toEqual({
+      ok: true,
+      source: `${appBrain}, ${ideBrain}`,
+    });
+    // Newest activity first; the duplicate root appears once, from the fresher directory
+    expect(result.data.map((g) => [g.rootConversationId, g.title])).toEqual([
+      ["root-shared", "Fresh Copy"],
+      ["root-app", "App Swarm"],
+    ]);
+
+    // Nothing found anywhere: every searched directory is reported
+    const noneResult = await new LocalSwarmCollector({
+      brainDir: missingBrain,
+      brainDirs: [missingBrain, join(baseDir, "also-missing")],
+    }).collect();
+    expect(noneResult.health.ok).toBe(false);
+    expect(noneResult.health.error).toContain(missingBrain);
+    expect(noneResult.health.error).toContain(join(baseDir, "also-missing"));
+    expect(noneResult.data).toEqual([]);
+  });
+
+  test("skips stale swarms before reading board.jsonl, deduplicates duplicate seq lines, and rejects unsafe conversation_id paths", async () => {
+    const baseDir = createTempDir("agent-board-swarm-hardening-");
+    const brainDir = join(baseDir, "brain");
+    const now = Date.parse("2026-11-29T12:30:00.000Z");
+    const staleMs = now - 48 * 3_600_000;
+
+    // 1. Stale swarm outside 24h lookback — all file mtimes are 48h old so
+    //    collectSingleSwarm returns null early before reading board.jsonl
+    const staleSwarmDir = join(brainDir, "stale-root", ".system_generated", "swarm");
+    mkdirSync(staleSwarmDir, { recursive: true });
+    const staleSwarmJson = join(staleSwarmDir, "swarm.json");
+    const staleMembersJson = join(staleSwarmDir, "members.json");
+    const staleBoardPath = join(staleSwarmDir, "board.jsonl");
+    writeFileSync(
+      staleSwarmJson,
+      JSON.stringify({ swarm_id: "stale-swarm", created_at: new Date(staleMs).toISOString() }),
+    );
+    writeFileSync(
+      staleMembersJson,
+      JSON.stringify({ title: "Stale Swarm", members: { coordinator: { role: "coordinator" } } }),
+    );
+    writeFileSync(staleBoardPath, '{"seq":1,"agent":"coordinator","text":"old"}\n');
+    for (const p of [staleSwarmJson, staleMembersJson, staleBoardPath]) {
+      utimesSync(p, staleMs / 1000, staleMs / 1000);
+    }
+
+    // 2. Active swarm with duplicate seq entries and path-traversal conversation_id
+    const activeRoot = join(brainDir, "active-root");
+    const activeSwarmDir = join(activeRoot, ".system_generated", "swarm");
+    const activeSubagentsDir = join(activeRoot, ".system_generated", "subagents");
+    mkdirSync(activeSwarmDir, { recursive: true });
+    mkdirSync(activeSubagentsDir, { recursive: true });
+
+    // Place a decoy JSON outside subagents/ at `<activeRoot>/secret.json`
+    // which `join(subagentsDir, "../../secret.json")` would resolve to if unguarded.
+    writeFileSync(
+      join(activeRoot, "secret.json"),
+      JSON.stringify({ workspaceUris: ["file:///should/never/be/read"] }),
+    );
+
+    writeFileSync(
+      join(activeSwarmDir, "swarm.json"),
+      JSON.stringify({ swarm_id: "active-swarm", created_at: new Date(now - 60_000).toISOString() }),
+    );
+    writeFileSync(
+      join(activeSwarmDir, "members.json"),
+      JSON.stringify({
+        title: "Active Swarm",
+        members: {
+          coordinator: { conversation_id: "active-root", role: "coordinator" },
+          worker: { conversation_id: "../../secret", role: "worker" },
+        },
+      }),
+    );
+    writeFileSync(
+      join(activeSwarmDir, "board.jsonl"),
+      [
+        JSON.stringify({
+          seq: 1,
+          agent: "coordinator",
+          time: "2026-11-29 12:00:00",
+          text: "@worker first draft",
+        }),
+        JSON.stringify({
+          seq: 1,
+          agent: "coordinator",
+          time: "2026-11-29 12:01:00",
+          text: "@worker [done] final replacement",
+        }),
+        JSON.stringify({
+          seq: 2,
+          agent: "worker",
+          time: "2026-11-29 12:02:00",
+          text: "@coordinator ack #1",
+        }),
+      ].join("\n"),
+    );
+
+    const collector = new LocalSwarmCollector({
+      brainDir,
+      lookbackHours: 24,
+      nowMs: () => now,
+    });
+    const result = await collector.collect();
+
+    expect(result.health.ok).toBe(true);
+    expect(result.data).toHaveLength(1);
+
+    const graph = result.data[0]!;
+    expect(graph.swarmId).toBe("active-swarm");
+    // Duplicate seq 1 deduplicated (last valid line wins)
+    expect(graph.events).toHaveLength(2);
+    expect(graph.events[0]).toMatchObject({
+      seq: 1,
+      kind: "done",
+      summary: "final replacement",
+    });
+    expect(graph.edges.find((e) => e.id === "coordinator->worker")).toMatchObject({
+      count: 1,
+      lastKind: "done",
+    });
+    // Traversal conversation_id MUST NOT load ../../secret.json
+    const workerMember = graph.members.find((m) => m.name === "worker")!;
+    expect(workerMember.workspaces).toEqual([]);
   });
 
   test("preserves v0.1 computeSnapshotHash invariance when swarms is undefined and updates hash when swarms mutates", async () => {

@@ -11,12 +11,13 @@
   .swarm-pane { border-right: none; border-bottom: 1px solid var(--border-subtle); overflow: visible; }
   .workflow-view, .tree-view, .graph-section, .timeline-section, .timeline-body, .main-pane, .right-pane-content, .worktree-section, .worktree-list { overflow: visible; }
   .timeline-body.has-detail { grid-template-columns: 1fr; }
-  .event-detail-pane { border-left: none; border-top: 1px solid var(--border-default); max-height: 44vh; }
+  .timeline-section.is-fullscreen .timeline-body.has-detail { grid-template-columns: 1fr; }
+  .event-detail-pane:not(.is-fullscreen) { border-left: none; border-top: 1px solid var(--border-default); max-height: 44vh; }
   .right-pane-rail { flex-direction: row; justify-content: space-between; padding: 8px 14px; border-left: none; border-top: 1px solid var(--border-subtle); }
   .rail-label { writing-mode: horizontal-tb; transform: none; }
-  .graph-canvas-scroll { max-height: 55vh; }
-  .timeline-list { max-height: 36vh; }
-  .sidebar-body { max-height: 46vh; }
+  .workflow-view:not(.is-fullscreen) .graph-canvas-scroll { max-height: 55vh; }
+  .timeline-section:not(.is-fullscreen) .timeline-list { max-height: 36vh; }
+  .swarm-pane:not(.is-tree-fullscreen) .sidebar-body { max-height: 46vh; }
   .radar-alert-list { max-height: none; }
 }
 @media (max-width: 560px) {

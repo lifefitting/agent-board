@@ -189,8 +189,10 @@ export function computeBoardSummary(
 
 /**
  * Session-first multi-repo board snapshot collector:
- * 1. Collects Antigravity SQLite agent forest (`AgyCollector`).
- * 2. Discovers active native swarms and their repositories (`LocalSwarmCollector`).
+ * 1. Collects Antigravity SQLite agent forest (`AgyCollector`), merged across
+ *    every observed data directory (`config.dbPaths`).
+ * 2. Discovers active native swarms and their repositories (`LocalSwarmCollector`)
+ *    across every observed brain directory (`config.brainDirs`).
  * 3. Resolves primary repository (explicit `--repo`/`TARGET_REPO_PATH` wins;
  *    otherwise auto-detects from the newest active Swarm, falling back to `cwd`).
  * 4. Collects Git worktrees & conflicts concurrently across all unique
@@ -202,12 +204,23 @@ export async function collectBoardSnapshot(
   deps?: BoardSnapshotCollectors,
 ): Promise<BoardSnapshot> {
   const nowMs = deps?.nowMs ?? (() => Date.now());
-  const brainDir = config.brainDir ?? getDefaultAgyBrainDir(config.dbPath);
+  const dbPaths =
+    config.dbPaths !== undefined && config.dbPaths.length > 0
+      ? config.dbPaths
+      : [config.dbPath];
+  const brainDirs =
+    config.brainDirs !== undefined && config.brainDirs.length > 0
+      ? config.brainDirs
+      : config.brainDir !== undefined
+        ? [config.brainDir]
+        : dbPaths.map((dbPath) => getDefaultAgyBrainDir(dbPath));
+  const brainDir = brainDirs[0] ?? getDefaultAgyBrainDir(config.dbPath);
 
   const agyCollector =
     deps?.agyCollector ??
     new AgyCollector({
       dbPath: config.dbPath,
+      dbPaths,
       busyTimeoutMs: config.sqliteBusyTimeoutMs,
       lookbackHours: config.lookbackHours,
       nowMs,
@@ -217,6 +230,7 @@ export async function collectBoardSnapshot(
     deps?.swarmCollector ??
     new LocalSwarmCollector({
       brainDir,
+      brainDirs,
       lookbackHours: config.lookbackHours,
       nowMs,
     });

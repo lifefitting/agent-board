@@ -32,12 +32,13 @@ export function renderRefGraph(swarm, filteredEvents) {
   }
 
   if (layout.nodeBoxes.size === 0) {
+    state.lastRefGraphLayout = null;
     const empty = el("div", "state-card");
     empty.style.margin = "10px 14px";
     empty.appendChild(el("div", "state-card-title", t("noMatchingEventsTitle")));
     empty.appendChild(el("div", "state-card-desc", t("noFilteredEventsDesc")));
     dom.refGraphScroll.appendChild(empty);
-    return;
+    return new Set();
   }
 
   const selSeq = state.selectedEventSeq !== null && layout.nodeBoxes.has(state.selectedEventSeq)
@@ -351,4 +352,5 @@ export function renderRefGraph(swarm, filteredEvents) {
   svg.appendChild(nodesLayer);
 
   dom.refGraphScroll.appendChild(svg);
+  return new Set(layout.nodeBoxes.keys());
 }

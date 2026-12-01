@@ -58,7 +58,8 @@ bun run build        # ./agent-board single binary
 - **Board times** in `board.jsonl` are local time; SQLite timestamps are UTC.
 - **Xcode:** `/usr/bin/xed` exists on every Mac as a stub. Xcode counts as installed only when a real `Xcode.app` is found.
 - **This directory is not a Git repository**, so running the board here shows the "changed files" fallback. Do not run `git init` here as a side effect of other work.
-- **Sandbox:** tests that bind loopback ports, `bun build --compile`, and reads of `~/.gemini/antigravity-cli/` need unsandboxed execution.
+- **Data directories:** Antigravity writes `conversation_summaries.db` and `brain/` under a different `~/.gemini/` directory depending on how it was launched: `antigravity` (App and unified 2.6.0+), `antigravity-ide` (IDE mode), `antigravity-cli` (standalone CLI). Without `--db`, all of them are read and merged (`AGY_DATA_DIR_NAMES` in `config.ts`); add a new location to that list rather than changing a single default.
+- **Sandbox:** tests that bind loopback ports, `bun build --compile`, and reads of `~/.gemini/antigravity*/` need unsandboxed execution.
 
 ## Known gaps
 

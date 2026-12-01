@@ -29,7 +29,7 @@ function jsonResponse(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function installGlobals(globals, requests) {
+function installGlobals(globals, requests, getCustomFetch) {
   for (const [name, value] of Object.entries(globals)) {
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   }
@@ -39,6 +39,11 @@ function installGlobals(globals, requests) {
   globalThis.fetch = (input, init) => {
     if (typeof input !== "string" || !input.startsWith("/")) return realFetch(input, init);
     requests.push({ url: input, method: init?.method ?? "GET", body: init?.body ?? null });
+    const custom = getCustomFetch();
+    if (custom) {
+      const handled = custom(input, init);
+      if (handled !== undefined) return handled;
+    }
     if (input === "/api/ides") return Promise.resolve(jsonResponse(200, DETECTED_IDES));
     if (input === "/api/open") return Promise.resolve(jsonResponse(200, { ok: true }));
     // No HTTP snapshot: tests feed snapshots through the SSE stream instead.
@@ -58,7 +63,8 @@ export function bootApp() {
     const indexHtml = readUiFile("index.html");
     const { window, document, globals } = createFakeDom(indexHtml);
     const requests = [];
-    installGlobals(globals, requests);
+    let customFetch = null;
+    installGlobals(globals, requests, () => customFetch);
 
     const stylesheets = [...indexHtml.matchAll(/<link rel="stylesheet" href="\/ui\/([^"]+)"/g)].map((m) => m[1]);
     const rules = parseStylesheets(stylesheets.map(readUiFile));
@@ -66,6 +72,7 @@ export function bootApp() {
     await import("../../../src/ui/main.js");
     const { state } = await import("../../../src/ui/core/state.js");
     const { setFullscreenPane } = await import("../../../src/ui/layout/fullscreen.js");
+    const { applyDetectedIdes } = await import("../../../src/ui/features/ide.js");
     await flush();
 
     const byId = (id) => {
@@ -82,6 +89,9 @@ export function bootApp() {
       byId,
       query: (selector) => document.querySelector(selector),
       queryAll: (selector) => document.querySelectorAll(selector),
+      setFetchHandler(fn) {
+        customFetch = typeof fn === "function" ? fn : null;
+      },
       click(target) {
         const node = typeof target === "string" ? document.querySelector(target) : target;
         if (!node) throw new Error(`Nothing to click for ${target}`);
@@ -101,9 +111,14 @@ export function bootApp() {
       },
       /** Back to a freshly loaded board showing `snapshot` (default: one swarm). */
       reset(snapshot = makeBoardSnapshot()) {
+        customFetch = null;
         if (state.guideOpen) keydown(document, "Escape");
         if (state.lang !== "en") document.querySelector('.lang-btn[data-lang="en"]').click();
         setFullscreenPane(null);
+        if (state.reconnectTimer) {
+          window.clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = null;
+        }
         Object.assign(state, {
           viewModeOverride: null,
           agentScope: "all",
@@ -121,11 +136,35 @@ export function bootApp() {
           showCoordEdges: false,
           showMonitorEdges: false,
           manualPanelState: { graph: null, timeline: null, conflicts: null, worktrees: null, rightPane: null },
+          timelineHeightPx: null,
+          rightPaneWidthPx: null,
+          graphZoom: 1,
+          refGraphZoom: 1,
+          lastRefGraphLayout: { width: 0, height: 0 },
+          healthBannerExpanded: true,
           prevConflictCount: 0,
           closedDuringConflict: { rightPane: false, conflicts: false },
         });
         state.collapsedAgentIds.clear();
+        state.worktreeExpandOverrides.clear();
+        state.fileLineValues.clear();
+        const worktreeFilter = document.getElementById("worktree-filter");
+        if (worktreeFilter) worktreeFilter.value = "";
+        const wtDirtyOnly = document.getElementById("wt-dirty-only");
+        if (wtDirtyOnly) wtDirtyOnly.setAttribute("aria-pressed", "false");
+        const worktreeList = document.getElementById("worktree-list");
+        if (worktreeList) worktreeList.scrollTop = 0;
+        const timelineList = document.getElementById("timeline-list");
+        if (timelineList) timelineList.scrollTop = 0;
+        const guideBody = document.getElementById("guide-body");
+        if (guideBody) guideBody.scrollTop = 0;
+        const toastRegion = document.getElementById("toast-region");
+        if (toastRegion) toastRegion.replaceChildren();
+        document.body.classList.remove("is-resizing-right-pane", "is-resizing-timeline");
+        const workspace = document.getElementById("workspace");
+        if (workspace) workspace.classList.remove("is-resizing-horizontal");
         window.localStorage.clear();
+        applyDetectedIdes(DETECTED_IDES);
         document.body.focus();
         return app.pushSnapshot(snapshot);
       },

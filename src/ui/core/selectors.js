@@ -12,12 +12,13 @@ export function collectParentAgentIds(nodes, out) {
   }
 }
 
-export function buildRepoMatchRoots(snapshot) {
+export function buildRepoMatchRoots(snapshot, repoCtx) {
+  const source = repoCtx || snapshot;
   const roots = new Set();
-  const repo = normalizeFsPath(snapshot && snapshot.repoPath);
+  const repo = normalizeFsPath(source && source.repoPath);
   if (repo) roots.add(repo);
-  if (snapshot && Array.isArray(snapshot.worktrees)) {
-    for (const wt of snapshot.worktrees) {
+  if (source && Array.isArray(source.worktrees)) {
+    for (const wt of source.worktrees) {
       const p = normalizeFsPath(wt && wt.path);
       if (p) roots.add(p);
     }
@@ -169,9 +170,31 @@ export function getCoordinatorReceipt(member, allEdges, coordName) {
   return null;
 }
 
+export function getScopeRepoContext(snapshot) {
+  if (!snapshot) return getActiveRepoContext(snapshot, null);
+  const all = Array.isArray(snapshot.swarms) ? snapshot.swarms : [];
+  if (state.selectedSwarmId) {
+    const selected = all.find((s) => s && s.swarmId === state.selectedSwarmId) || null;
+    if (selected && selected.repoPath) {
+      const matched = findRepoSnapshot(snapshot, selected.repoPath);
+      if (matched) return getActiveRepoContext(snapshot, selected);
+      return {
+        repoPath: selected.repoPath,
+        worktrees: [],
+        conflicts: [],
+        recentFiles: [],
+        health: (snapshot.health && snapshot.health.git) || null,
+        autoDetected: Boolean(snapshot.repoAutoDetected),
+        fromSwarm: true
+      };
+    }
+  }
+  return getActiveRepoContext(snapshot, null);
+}
+
 export function getScopedSwarms(snapshot) {
   const all = Array.isArray(snapshot && snapshot.swarms) ? snapshot.swarms : [];
-  const roots = buildRepoMatchRoots(snapshot);
+  const roots = buildRepoMatchRoots(snapshot, getScopeRepoContext(snapshot));
   if (state.agentScope === "repo") {
     return all.filter((sw) => swarmMatchesRepo(sw, roots));
   }
@@ -187,9 +210,8 @@ export function resolveActiveSwarm(snapshot) {
     if (existing) return { scoped, active: existing };
   }
 
-  const roots = buildRepoMatchRoots(snapshot);
+  const roots = buildRepoMatchRoots(snapshot, getScopeRepoContext(snapshot));
   const repoPreferred = scoped.find((s) => swarmMatchesRepo(s, roots)) || scoped[0];
-  state.selectedSwarmId = repoPreferred.swarmId;
   return { scoped, active: repoPreferred };
 }
 

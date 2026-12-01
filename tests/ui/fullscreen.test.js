@@ -7,7 +7,7 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 
-import { bootApp } from "./helpers/app.js";
+import { bootApp, readUiFile } from "./helpers/app.js";
 import { makeBoardSnapshot } from "../fixtures/board-snapshot.ts";
 
 const app = await bootApp();
@@ -200,5 +200,95 @@ describe("keyboard", () => {
     expect(app.isRendered("#toggle-timeline-fullscreen")).toBe(false);
     app.byId("toggle-timeline-fullscreen").click();
     expect(app.state.fullscreenPane).toBeNull();
+  });
+});
+
+describe("fullscreen exit guards and responsive rules", () => {
+  test("detail fullscreen exits automatically when SSE snapshot drops the selected event", () => {
+    app.click('#timeline-list [data-event-seq="1"]');
+    app.click("#toggle-detail-fullscreen");
+    expect(app.state.fullscreenPane).toBe("detail");
+    expect(hasClass("timeline-section", "has-fullscreen-child")).toBe(true);
+
+    const next = makeBoardSnapshot();
+    next.swarms[0].events = next.swarms[0].events.filter((ev) => ev.seq !== 1);
+    app.pushSnapshot(next);
+
+    expect(app.state.selectedEventSeq).toBeNull();
+    expect(app.state.fullscreenPane).toBeNull();
+    expect(hasClass("timeline-section", "has-fullscreen-child")).toBe(false);
+    expect(hasClass("event-detail-pane", "is-fullscreen")).toBe(false);
+
+    // F shortcut is no longer blocked by stale detail fullscreen.
+    app.press("f");
+    expect(app.state.fullscreenPane).toBe("graph");
+  });
+
+  test("detail fullscreen exits automatically on swarm switch", () => {
+    app.reset(makeBoardSnapshot({ swarms: 2 }));
+    app.click('#timeline-list [data-event-seq="2"]');
+    app.click("#toggle-detail-fullscreen");
+    expect(app.state.fullscreenPane).toBe("detail");
+
+    app.click('#swarm-selector-bar .swarm-tab[data-swarm-id="swarm-2"]');
+    expect(app.state.selectedSwarmId).toBe("swarm-2");
+    expect(app.state.selectedEventSeq).toBeNull();
+    expect(app.state.fullscreenPane).toBeNull();
+    expect(hasClass("timeline-section", "has-fullscreen-child")).toBe(false);
+  });
+
+  test("clicking Focus in Graph exits detail and timeline fullscreen", () => {
+    app.click('#timeline-list [data-event-seq="2"]');
+    app.click("#toggle-detail-fullscreen");
+    expect(app.state.fullscreenPane).toBe("detail");
+
+    const focusBtn = app.queryAll("#event-detail-pane button").find((btn) => btn.textContent === "Focus in Graph");
+    expect(focusBtn).toBeTruthy();
+    app.click(focusBtn);
+    expect(app.state.fullscreenPane).toBeNull();
+    expect(app.state.selectedEdgeId).toBe("builder->reviewer");
+
+    app.click("#toggle-timeline-fullscreen");
+    expect(app.state.fullscreenPane).toBe("timeline");
+    const focusBtn2 = app.queryAll("#event-detail-pane button").find((btn) => btn.textContent === "Focus in Graph");
+    app.click(focusBtn2);
+    expect(app.state.fullscreenPane).toBeNull();
+  });
+
+  test("clicking inspector worktree chip exits graph fullscreen and reveals right pane", () => {
+    app.click("#toggle-swarm-fullscreen");
+    expect(app.state.fullscreenPane).toBe("graph");
+
+    app.click('.svg-node[data-node-name="builder"]');
+    const wtLink = app.query("#inspector-strip .inspector-chip.is-link");
+    expect(wtLink).toBeTruthy();
+    app.click(wtLink);
+
+    expect(app.state.fullscreenPane).toBeNull();
+    expect(hasClass("workflow-view", "is-fullscreen")).toBe(false);
+    expect(app.isRendered("#right-pane")).toBe(true);
+    expect(app.isRendered("#worktree-list")).toBe(true);
+  });
+
+  test("collapsed tree fullscreen with 0 agents keeps #agent-summary-bar hidden", () => {
+    const emptySnap = makeBoardSnapshot({ swarms: 0 });
+    emptySnap.agents = [];
+    emptySnap.summary.totalAgents = 0;
+    app.reset(emptySnap);
+
+    app.click("#toggle-graph-panel");
+    app.click(swarmButton());
+    expect(hasClass("swarm-pane", "is-tree-fullscreen")).toBe(true);
+    expect(app.byId("agent-summary-bar").hidden).toBe(true);
+    expect(app.isRendered("#agent-summary-bar")).toBe(false);
+  });
+
+  test("responsive.css scopes mobile max-height caps to non-fullscreen panes", () => {
+    const css = readUiFile("styles/responsive.css");
+    expect(css).toContain(".workflow-view:not(.is-fullscreen) .graph-canvas-scroll");
+    expect(css).toContain(".timeline-section:not(.is-fullscreen) .timeline-list");
+    expect(css).toContain(".swarm-pane:not(.is-tree-fullscreen) .sidebar-body");
+    expect(css).toContain(".event-detail-pane:not(.is-fullscreen)");
+    expect(css).toContain(".timeline-section.is-fullscreen .timeline-body.has-detail");
   });
 });

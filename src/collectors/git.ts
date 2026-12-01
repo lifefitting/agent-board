@@ -50,7 +50,10 @@ const SKIPPED_SCAN_DIRS = new Set<string>([
   "DerivedData",
 ]);
 
-const SKIPPED_SCAN_FILES = new Set<string>([".DS_Store", "Thumbs.db"]);
+const SKIPPED_SCAN_FILES = new Set<string>([".DS_Store"]);
+
+export const DEFAULT_GIT_COMMAND_TIMEOUT_MS = 10_000;
+const GIT_KILL_GRACE_MS = 500;
 
 export interface ScanRecentFilesOptions {
   /** Maximum number of recently modified files to return (default: 60) */
@@ -85,8 +88,7 @@ function formatErrorMessage(error: unknown): string {
 }
 
 function toPosixRepoPath(rawPath: string): string {
-  const normalized = rawPath.replace(/\\/g, "/");
-  return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+  return rawPath.startsWith("./") ? rawPath.slice(2) : rawPath;
 }
 
 function unquoteGitPath(raw: string): string {
@@ -555,10 +557,12 @@ export function scanRecentWorkspaceFiles(
     { dir: root, relPrefix: "", depth: 0 },
   ];
 
+  let queueIdx = 0;
   let entriesScanned = 0;
 
-  while (queue.length > 0 && entriesScanned < maxEntriesScanned) {
-    const current = queue.shift();
+  while (queueIdx < queue.length && entriesScanned < maxEntriesScanned) {
+    const current = queue[queueIdx];
+    queueIdx += 1;
     if (!current) break;
 
     let dirents;
@@ -574,9 +578,14 @@ export function scanRecentWorkspaceFiles(
       if (entriesScanned >= maxEntriesScanned) {
         break;
       }
-      entriesScanned += 1;
 
       if (dirent.isSymbolicLink()) {
+        continue;
+      }
+      if (dirent.isDirectory() && SKIPPED_SCAN_DIRS.has(dirent.name)) {
+        continue;
+      }
+      if (dirent.isFile() && SKIPPED_SCAN_FILES.has(dirent.name)) {
         continue;
       }
 
@@ -598,7 +607,11 @@ export function scanRecentWorkspaceFiles(
       }
 
       if (stat.isDirectory()) {
-        if (!SKIPPED_SCAN_DIRS.has(dirent.name) && current.depth < maxDepth) {
+        if (SKIPPED_SCAN_DIRS.has(dirent.name)) {
+          continue;
+        }
+        entriesScanned += 1;
+        if (current.depth < maxDepth) {
           queue.push({
             dir: absPath,
             relPrefix: relPath,
@@ -615,6 +628,8 @@ export function scanRecentWorkspaceFiles(
       if (SKIPPED_SCAN_FILES.has(dirent.name)) {
         continue;
       }
+
+      entriesScanned += 1;
 
       if (stat.size > maxFileSizeBytes) {
         continue;
@@ -641,8 +656,12 @@ export function scanRecentWorkspaceFiles(
   return results.slice(0, maxFiles);
 }
 
-async function runGitCommand(args: string[]): Promise<GitCommandResult> {
-  const proc = Bun.spawn(["git", ...args], {
+async function runGitCommand(
+  args: string[],
+  timeoutMs: number = DEFAULT_GIT_COMMAND_TIMEOUT_MS,
+  gitBin: string = "git",
+): Promise<GitCommandResult> {
+  const proc = Bun.spawn([gitBin, ...args], {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -652,22 +671,75 @@ async function runGitCommand(args: string[]): Promise<GitCommandResult> {
     },
   });
 
-  const stdoutPromise =
-    proc.stdout && typeof proc.stdout !== "number"
-      ? Bun.readableStreamToText(proc.stdout)
-      : Promise.resolve("");
-  const stderrPromise =
-    proc.stderr && typeof proc.stderr !== "number"
-      ? Bun.readableStreamToText(proc.stderr)
-      : Promise.resolve("");
+  const stdoutStream =
+    proc.stdout && typeof proc.stdout !== "number" ? proc.stdout : null;
+  const stderrStream =
+    proc.stderr && typeof proc.stderr !== "number" ? proc.stderr : null;
 
-  const [stdout, stderr, exitCode] = await Promise.all([
-    stdoutPromise,
-    stderrPromise,
-    proc.exited,
-  ]);
+  const stdoutPromise = stdoutStream
+    ? Bun.readableStreamToText(stdoutStream).catch(() => "")
+    : Promise.resolve("");
+  const stderrPromise = stderrStream
+    ? Bun.readableStreamToText(stderrStream).catch(() => "")
+    : Promise.resolve("");
 
-  return { exitCode, stdout, stderr };
+  let timedOut = false;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // Process may have already exited
+      }
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Process may have already exited
+        }
+      }, GIT_KILL_GRACE_MS);
+      const killTimerObj = killTimer as unknown as { unref?: () => void };
+      if (typeof killTimerObj.unref === "function") {
+        killTimerObj.unref();
+      }
+      if (stdoutStream && !stdoutStream.locked) {
+        void stdoutStream.cancel().catch(() => {});
+      }
+      if (stderrStream && !stderrStream.locked) {
+        void stderrStream.cancel().catch(() => {});
+      }
+      reject(new Error(`git ${args.join(" ")} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    const [exitCode, stdout, stderr] = await Promise.race([
+      Promise.all([proc.exited, stdoutPromise, stderrPromise]),
+      timeoutPromise,
+    ]);
+    return { exitCode, stdout, stderr };
+  } finally {
+    if (timeoutTimer !== undefined) {
+      clearTimeout(timeoutTimer);
+    }
+    if (!timedOut) {
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+      }
+    } else {
+      void proc.exited
+        .catch(() => undefined)
+        .finally(() => {
+          if (killTimer !== undefined) {
+            clearTimeout(killTimer);
+          }
+        });
+    }
+  }
 }
 
 /**
@@ -676,9 +748,21 @@ async function runGitCommand(args: string[]): Promise<GitCommandResult> {
 export class GitWorktreeCollector implements WorktreeCollector {
   readonly name = "git";
   private readonly repoPath: string;
+  private readonly commandTimeoutMs: number;
+  private readonly gitBin: string;
 
   constructor(options: GitWorktreeCollectorOptions) {
     this.repoPath = options.repoPath;
+    this.commandTimeoutMs =
+      options.commandTimeoutMs !== undefined &&
+      Number.isFinite(options.commandTimeoutMs) &&
+      options.commandTimeoutMs > 0
+        ? Math.floor(options.commandTimeoutMs)
+        : DEFAULT_GIT_COMMAND_TIMEOUT_MS;
+    this.gitBin =
+      options.gitBin && options.gitBin.trim().length > 0
+        ? options.gitBin
+        : "git";
   }
 
   async collect(): Promise<CollectorOutput<GitWorktreeData>> {
@@ -695,13 +779,11 @@ export class GitWorktreeCollector implements WorktreeCollector {
 
     let listResult: GitCommandResult;
     try {
-      listResult = await runGitCommand([
-        "-C",
-        this.repoPath,
-        "worktree",
-        "list",
-        "--porcelain",
-      ]);
+      listResult = await runGitCommand(
+        ["-C", this.repoPath, "worktree", "list", "--porcelain"],
+        this.commandTimeoutMs,
+        this.gitBin,
+      );
     } catch (error) {
       return {
         data: { worktrees: [], conflicts: [] },
@@ -727,6 +809,7 @@ export class GitWorktreeCollector implements WorktreeCollector {
     }
 
     const parsedWorktrees = parseWorktreeListPorcelain(listResult.stdout);
+    const statusErrors: string[] = [];
 
     const enrichedWorktrees = await Promise.all(
       parsedWorktrees.map(async (wt): Promise<WorktreeInfo> => {
@@ -738,15 +821,16 @@ export class GitWorktreeCollector implements WorktreeCollector {
         }
 
         try {
-          const statusResult = await runGitCommand([
-            "-C",
-            wt.path,
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-          ]);
+          const statusResult = await runGitCommand(
+            ["-C", wt.path, "status", "--porcelain=v1", "-z", "-uall"],
+            this.commandTimeoutMs,
+            this.gitBin,
+          );
           if (statusResult.exitCode !== 0) {
+            const detail =
+              statusResult.stderr.trim() ||
+              `git status exited with code ${statusResult.exitCode}`;
+            statusErrors.push(`${wt.path}: ${detail}`);
             return { ...wt, changes: [], isDirty: false };
           }
           const changes = parseGitStatusPorcelain(statusResult.stdout, wt.path);
@@ -755,7 +839,8 @@ export class GitWorktreeCollector implements WorktreeCollector {
             changes,
             isDirty: changes.length > 0,
           };
-        } catch {
+        } catch (error) {
+          statusErrors.push(`${wt.path}: ${formatErrorMessage(error)}`);
           return { ...wt, changes: [], isDirty: false };
         }
       }),
@@ -769,6 +854,21 @@ export class GitWorktreeCollector implements WorktreeCollector {
     });
 
     const conflicts = detectConflicts(enrichedWorktrees);
+
+    if (statusErrors.length > 0) {
+      statusErrors.sort(compareStrings);
+      return {
+        data: {
+          worktrees: enrichedWorktrees,
+          conflicts,
+        },
+        health: {
+          ok: false,
+          source: this.repoPath,
+          error: `git status failed for ${statusErrors.join("; ")}`,
+        },
+      };
+    }
 
     return {
       data: {

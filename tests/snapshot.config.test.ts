@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import {
   computeSnapshotHash,
   correlateSwarmWorktrees,
 } from "../src/collectors/index.ts";
+import { renderManifest } from "../scripts/gen-ui-manifest.ts";
 import {
   DEFAULT_HOST,
   DEFAULT_LOOKBACK_HOURS,
@@ -17,6 +19,8 @@ import {
   DEFAULT_SSE_HEARTBEAT_MS,
   formatUsage,
   loadConfig,
+  MAX_LOOKBACK_HOURS,
+  MAX_POLL_INTERVAL_MS,
   parseCliArgs,
 } from "../src/config.ts";
 import { createBoardServer, type BoardServerHandle } from "../src/server.ts";
@@ -294,8 +298,20 @@ describe("loadConfig & parseCliArgs", () => {
       port: DEFAULT_PORT,
       repoPath: "/work/app",
       repoExplicit: false,
-      dbPath: "/Users/alice/.gemini/antigravity-cli/conversation_summaries.db",
-      brainDir: "/Users/alice/.gemini/antigravity-cli/brain",
+      // Primary = unified Antigravity App / 2.6.0+ directory; the IDE-mode and
+      // standalone CLI directories are observed alongside it.
+      dbPath: "/Users/alice/.gemini/antigravity/conversation_summaries.db",
+      dbPaths: [
+        "/Users/alice/.gemini/antigravity/conversation_summaries.db",
+        "/Users/alice/.gemini/antigravity-ide/conversation_summaries.db",
+        "/Users/alice/.gemini/antigravity-cli/conversation_summaries.db",
+      ],
+      brainDir: "/Users/alice/.gemini/antigravity/brain",
+      brainDirs: [
+        "/Users/alice/.gemini/antigravity/brain",
+        "/Users/alice/.gemini/antigravity-ide/brain",
+        "/Users/alice/.gemini/antigravity-cli/brain",
+      ],
       pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
       sseHeartbeatMs: DEFAULT_SSE_HEARTBEAT_MS,
       sqliteBusyTimeoutMs: DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
@@ -321,6 +337,19 @@ describe("loadConfig & parseCliArgs", () => {
     );
     expect(derivedBrain.brainDir).toBe("/Users/alice/custom/brain");
     expect(derivedBrain.repoExplicit).toBe(false);
+    // An explicit DB is observed alone, never mixed with the default directories
+    expect(derivedBrain.dbPaths).toEqual(["/Users/alice/custom/agy.db"]);
+    expect(derivedBrain.brainDirs).toEqual(["/Users/alice/custom/brain"]);
+
+    // An explicit brain dir alone still reads agents from every default DB
+    const brainOnly = loadConfig(
+      [],
+      { AGY_BRAIN_DIR: "~/custom-brain" },
+      "/work/app",
+      "/Users/alice",
+    );
+    expect(brainOnly.dbPaths).toEqual(defaults.dbPaths);
+    expect(brainOnly.brainDirs).toEqual(["/Users/alice/custom-brain"]);
 
     const fromEnv = loadConfig(
       [],
@@ -383,12 +412,23 @@ describe("loadConfig & parseCliArgs", () => {
     expect(formatUsage()).toContain("Usage: agent-board");
     expect(formatUsage()).toContain("--brain-dir");
     expect(formatUsage()).toContain("AGY_BRAIN_DIR");
+    expect(formatUsage()).toContain("POLL_INTERVAL_MS");
+    expect(formatUsage()).toContain("LOOKBACK_HOURS");
 
     expect(() => loadConfig(["--port", "0"], {}, "/work", "/home")).toThrow(
       /Invalid --port/,
     );
     expect(() => loadConfig(["--port", "70000"], {}, "/work", "/home")).toThrow(
       /Invalid --port/,
+    );
+    expect(() =>
+      loadConfig([], { POLL_INTERVAL_MS: String(MAX_POLL_INTERVAL_MS + 1) }, "/work", "/home"),
+    ).toThrow(/Invalid POLL_INTERVAL_MS/);
+    expect(() =>
+      loadConfig([], { LOOKBACK_HOURS: String(MAX_LOOKBACK_HOURS + 1) }, "/work", "/home"),
+    ).toThrow(/Invalid LOOKBACK_HOURS/);
+    expect(renderManifest(['dir/quote"file.js'])).toContain(
+      'import asset0 from "./dir/quote\\"file.js" with { type: "text" };',
     );
     expect(() => loadConfig(["--unknown"], {}, "/work", "/home")).toThrow(
       /Unknown CLI argument/,
@@ -399,6 +439,164 @@ describe("loadConfig & parseCliArgs", () => {
     expect(() => loadConfig(["--brain-dir"], {}, "/work", "/home")).toThrow(
       /Missing value/,
     );
+  });
+});
+
+describe("Zero-config discovery across Antigravity data directories", () => {
+  const now = Date.parse("2026-11-29T12:30:00.000Z");
+
+  /**
+   * Lays out `<home>/.gemini/<dirName>/` the way Antigravity does: a
+   * `conversation_summaries.db` with one running root conversation plus that
+   * root's native swarm files under `brain/`.
+   */
+  function seedDataDir(
+    home: string,
+    dirName: string,
+    rootId: string,
+    repoPath: string,
+    modifiedMs: number,
+  ): { dbPath: string; brainDir: string } {
+    const dataDir = join(home, ".gemini", dirName);
+    const brainDir = join(dataDir, "brain");
+    const swarmDir = join(brainDir, rootId, ".system_generated", "swarm");
+    mkdirSync(swarmDir, { recursive: true });
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new Database(dbPath, { create: true, readwrite: true });
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        last_modified_time DATETIME NOT NULL,
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    db.run(
+      `INSERT INTO conversation_summaries
+        (conversation_id, title, last_modified_time, workspace_uris, status)
+       VALUES (?, ?, ?, ?, ?)`,
+      rootId,
+      `Swarm in ${dirName}`,
+      new Date(modifiedMs).toISOString().replace("T", " ").replace("Z", "000+00:00"),
+      JSON.stringify([`file://${repoPath}`]),
+      "CASCADE_RUN_STATUS_RUNNING",
+    );
+    db.close();
+
+    writeFileSync(
+      join(swarmDir, "swarm.json"),
+      JSON.stringify({
+        swarm_id: `swarm-${rootId}`,
+        created_at: new Date(modifiedMs).toISOString(),
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: `Swarm in ${dirName}`,
+        members: {
+          coordinator: {
+            conversation_id: rootId,
+            role: "coordinator",
+            phase: "RUNNING",
+            wake_mode: "working",
+          },
+        },
+      }),
+    );
+
+    return { dbPath, brainDir };
+  }
+
+  function collectWithDefaults(home: string): Promise<BoardSnapshot> {
+    const noGit = (rp: string): WorktreeCollector => ({
+      name: "git",
+      async collect() {
+        return {
+          data: { worktrees: [], conflicts: [] },
+          health: { ok: true, source: rp },
+        };
+      },
+    });
+    // No --db / --brain-dir / env overrides: everything comes from defaults.
+    const config = loadConfig([], {}, join(home, "cwd"), home);
+    return collectBoardSnapshot(config, {
+      gitCollector: noGit(config.repoPath),
+      createGitCollector: noGit,
+      nowMs: () => now,
+    });
+  }
+
+  test("finds a swarm launched in Antigravity IDE mode (~/.gemini/antigravity-ide)", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "agent-board-home-ide-")));
+    tempDirs.push(home);
+    const repo = join(home, "repo-ide");
+    mkdirSync(repo, { recursive: true });
+    const ide = seedDataDir(home, "antigravity-ide", "root-ide", repo, now - 60_000);
+
+    const snap = await collectWithDefaults(home);
+
+    expect(snap.health.agy).toEqual({ ok: true, source: ide.dbPath });
+    expect(snap.health.swarm).toEqual({ ok: true, source: ide.brainDir });
+    expect(snap.agents.map((a) => a.id)).toEqual(["root-ide"]);
+    expect(snap.swarms?.map((s) => s.rootConversationId)).toEqual(["root-ide"]);
+    expect(snap.swarms?.[0]?.members[0]).toMatchObject({
+      name: "coordinator",
+      status: "working",
+      workspaces: [repo],
+    });
+    expect(snap.repoPath).toBe(repo);
+    expect(snap.repoAutoDetected).toBe(true);
+  });
+
+  test("merges the unified ~/.gemini/antigravity directory with the IDE-mode and standalone CLI directories", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "agent-board-home-all-")));
+    tempDirs.push(home);
+    const repoApp = join(home, "repo-app");
+    const repoIde = join(home, "repo-ide");
+    const repoCli = join(home, "repo-cli");
+    for (const repo of [repoApp, repoIde, repoCli]) mkdirSync(repo, { recursive: true });
+
+    const app = seedDataDir(home, "antigravity", "root-app", repoApp, now - 120_000);
+    const ide = seedDataDir(home, "antigravity-ide", "root-ide", repoIde, now - 60_000);
+    const cli = seedDataDir(home, "antigravity-cli", "root-cli", repoCli, now - 180_000);
+
+    const snap = await collectWithDefaults(home);
+
+    expect(snap.health.agy).toEqual({
+      ok: true,
+      source: [app.dbPath, ide.dbPath, cli.dbPath].join(", "),
+    });
+    expect(snap.health.swarm).toEqual({
+      ok: true,
+      source: [app.brainDir, ide.brainDir, cli.brainDir].join(", "),
+    });
+    // Most recently modified conversation first, whichever directory it lives in
+    expect(snap.agents.map((a) => a.id)).toEqual(["root-ide", "root-app", "root-cli"]);
+    expect(snap.swarms?.map((s) => s.rootConversationId).sort()).toEqual([
+      "root-app",
+      "root-cli",
+      "root-ide",
+    ]);
+    expect(Object.keys(snap.repos ?? {}).sort()).toEqual([repoApp, repoCli, repoIde]);
+  });
+
+  test("reports every searched location when no Antigravity data directory exists", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "agent-board-home-none-")));
+    tempDirs.push(home);
+
+    const snap = await collectWithDefaults(home);
+
+    expect(snap.agents).toEqual([]);
+    expect(snap.swarms).toEqual([]);
+    expect(snap.health.agy.ok).toBe(false);
+    for (const dirName of ["antigravity", "antigravity-ide", "antigravity-cli"]) {
+      const dbPath = join(home, ".gemini", dirName, "conversation_summaries.db");
+      expect(snap.health.agy.error).toContain(dbPath);
+      expect(snap.health.swarm?.error).toContain(join(home, ".gemini", dirName, "brain"));
+    }
   });
 });
 

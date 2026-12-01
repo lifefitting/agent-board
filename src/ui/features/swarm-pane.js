@@ -1,7 +1,7 @@
 import { el } from "../components/element.js";
 import { dom } from "../core/dom.js";
 import { sanitizeStatus } from "../core/format.js";
-import { buildRepoMatchRoots, classifySwarmEdge, findSwarmHubNames, getEffectiveViewMode, getMemberAlertBadge, getVisibleSwarmEdges, resolveActiveSwarm, swarmMatchesRepo } from "../core/selectors.js";
+import { buildRepoMatchRoots, classifySwarmEdge, findSwarmHubNames, getEffectiveViewMode, getMemberAlertBadge, getScopeRepoContext, getVisibleSwarmEdges, resolveActiveSwarm, swarmMatchesRepo } from "../core/selectors.js";
 import { state } from "../core/state.js";
 import { renderAgentTree } from "./agent-tree.js";
 import { renderConflictRadar } from "./conflict-radar.js";
@@ -106,6 +106,9 @@ export function selectSwarmById(swarmId) {
   state.selectedNodeName = null;
   state.selectedEdgeId = null;
   state.selectedEventSeq = null;
+  if (state.fullscreenPane === "detail") {
+    setFullscreenPane(null, { skipRender: true });
+  }
   if (state.snapshot) {
     syncPanelStatesForSnapshot(state.snapshot);
     applyPanelLayout(state.snapshot);
@@ -155,7 +158,7 @@ export function renderSwarmSelectorAndGoal(snapshot, scoped, active) {
     return;
   }
 
-  const roots = buildRepoMatchRoots(snapshot);
+  const roots = buildRepoMatchRoots(snapshot, getScopeRepoContext(snapshot));
   dom.swarmSelectorBar.hidden = false;
 
   for (const sw of scoped) {
@@ -237,7 +240,7 @@ export function renderSwarmPane(snapshot) {
     renderHandoffTimeline(active);
   } else {
     if (state.fullscreenPane === "timeline" || state.fullscreenPane === "detail") {
-      setFullscreenPane(null);
+      setFullscreenPane(null, { skipRender: true });
     }
     dom.swarmSelectorBar.hidden = true;
     dom.swarmGoalBanner.hidden = true;

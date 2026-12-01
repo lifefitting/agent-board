@@ -45,7 +45,8 @@ export function listUiAssetPaths(root: string = UI_ROOT): string[] {
 
 export function renderManifest(assetPaths: readonly string[]): string {
   const imports = assetPaths.map(
-    (rel, index) => `import asset${index} from "./${rel}" with { type: "text" };`,
+    (rel, index) =>
+      `import asset${index} from ${JSON.stringify(`./${rel}`)} with { type: "text" };`,
   );
   const entries = assetPaths.map(
     (rel, index) =>

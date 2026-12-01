@@ -643,6 +643,7 @@ describe("POST /api/open live HTTP handler", () => {
       detectIdes: makeStubDetectIdes({
         cursor: "/usr/local/bin/cursor",
         xcode: "/usr/bin/xed",
+        idea: "idea",
       }),
     });
     activeServers.push(handle);
@@ -657,6 +658,7 @@ describe("POST /api/open live HTTP handler", () => {
     expect(idesJson.ides.filter((i) => i.installed).map((i) => i.id)).toEqual([
       "cursor",
       "xcode",
+      "idea",
     ]);
 
     const idesWrongMethod = await fetch(`${handle.url}/api/ides`, { method: "POST" });
@@ -826,6 +828,7 @@ describe("POST /api/open live HTTP handler", () => {
       spawnIde: () => {
         throw new Error("idea binary not found in PATH");
       },
+      detectIdes: makeStubDetectIdes({ idea: "idea" }),
     });
     activeServers.push(handle);
 
@@ -860,6 +863,7 @@ describe("POST /api/open live HTTP handler", () => {
     mkdirSync(repoBEvil, { recursive: true });
     mkdirSync(outsideDir, { recursive: true });
 
+    const unrelatedCwdFile = join(unrelatedCwd, "private.txt");
     const repoAFile = join(repoA, "src", "a.ts");
     const repoBFile = join(repoB, "src", "b.ts");
     const repoBWtFile = join(repoBWt, "src", "wt.ts");
@@ -867,6 +871,7 @@ describe("POST /api/open live HTTP handler", () => {
     const outsideFile = join(outsideDir, "outside.txt");
     const escapeLinkInRepoB = join(repoB, "escape-link.ts");
 
+    writeFileSync(unrelatedCwdFile, "home secret\n");
     writeFileSync(repoAFile, "export const a = 1;\n");
     writeFileSync(repoBFile, "export const b = 2;\n");
     writeFileSync(repoBWtFile, "export const wt = 3;\n");
@@ -1005,17 +1010,24 @@ describe("POST /api/open live HTTP handler", () => {
         }),
       },
       spawnIde,
-      detectIdes: makeStubDetectIdes(),
+      detectIdes: makeStubDetectIdes({ xcode: "xed", idea: "idea" }),
     });
     activeServers.push(handle);
 
     // Ensure snapshot is populated and check getAllowedRoots + /api/health
     const snap = await handle.refreshNow();
+    expect(snap.repoAutoDetected).toBe(true);
     const roots = getAllowedRoots(config.repoPath, snap);
     expect(roots).toContain(repoA);
     expect(roots).toContain(repoB);
     expect(roots).toContain(repoBWt);
+    expect(roots).not.toContain(unrelatedCwd);
     expect(roots).not.toContain(repoBEvil);
+
+    // Explicit --repo still includes config.repoPath
+    expect(
+      getAllowedRoots(config.repoPath, snap, { repoExplicit: true }),
+    ).toContain(unrelatedCwd);
 
     const healthResp = await fetch(`${handle.url}/api/health`);
     expect(healthResp.status).toBe(200);
@@ -1077,6 +1089,14 @@ describe("POST /api/open live HTTP handler", () => {
       code: "PATH_OUTSIDE_ALLOWED_ROOTS",
     });
 
+    // 5. Unrelated launch cwd MUST NOT leak into allowedRoots during auto-detect
+    const cwdResp = await postOpen({ ide: "idea", file: unrelatedCwdFile });
+    expect(cwdResp.status).toBe(403);
+    expect((await cwdResp.json()) as OpenFileErrorResponse).toMatchObject({
+      ok: false,
+      code: "PATH_OUTSIDE_ALLOWED_ROOTS",
+    });
+
     expect(spawnIde).toHaveBeenCalledTimes(4);
   });
 
@@ -1130,7 +1150,7 @@ describe("POST /api/open live HTTP handler", () => {
         },
       },
       spawnIde,
-      detectIdes: makeStubDetectIdes(),
+      detectIdes: makeStubDetectIdes({ xcode: "xed" }),
     });
     activeServers.push(handle);
 
@@ -1172,5 +1192,210 @@ describe("POST /api/open live HTTP handler", () => {
       code: "PATH_OUTSIDE_ALLOWED_ROOTS",
     });
     expect(spawnIde).toHaveBeenCalledTimes(2);
+  });
+
+  test("enforces CSRF, Host, Origin, Sec-Fetch-Site, Content-Type (415), and 16KB body-size (413) guards", async () => {
+    const fx = createSecurityFixture();
+    const spawnIde = mock((_cmd: string[]) => {});
+    const config: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      repoPath: fx.repoDir,
+      repoExplicit: true,
+      dbPath: "/mock/agy.db",
+      pollIntervalMs: 60_000,
+      sseHeartbeatMs: 60_000,
+      sqliteBusyTimeoutMs: 1000,
+      lookbackHours: 24,
+    };
+
+    const handle = createBoardServer(config, {
+      collectors: {
+        agyCollector: {
+          name: "agy",
+          async collect() {
+            return { data: [], health: { ok: true, source: "/mock/agy.db" } };
+          },
+        },
+        gitCollector: {
+          name: "git",
+          async collect() {
+            return {
+              data: { worktrees: [], conflicts: [] },
+              health: { ok: true, source: fx.repoDir },
+            };
+          },
+        },
+      },
+      spawnIde,
+      detectIdes: makeStubDetectIdes({ cursor: "/usr/local/bin/cursor" }),
+    });
+    activeServers.push(handle);
+
+    const validBody = JSON.stringify({
+      ide: "cursor",
+      file: fx.repoFile,
+      line: 1,
+    });
+
+    // 1. text/plain CORS simple request -> 415
+    const wrongContentType = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: validBody,
+    });
+    expect(wrongContentType.status).toBe(415);
+    expect((await wrongContentType.json()) as OpenFileErrorResponse).toMatchObject({
+      ok: false,
+      code: "INVALID_JSON",
+    });
+
+    // 2. Cross-origin Origin header -> 403
+    const evilOrigin = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+      },
+      body: validBody,
+    });
+    expect(evilOrigin.status).toBe(403);
+
+    // 3. Origin: null -> 403
+    const nullOrigin = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "null",
+      },
+      body: validBody,
+    });
+    expect(nullOrigin.status).toBe(403);
+
+    // 4. Sec-Fetch-Site: cross-site -> 403
+    const crossSite = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: validBody,
+    });
+    expect(crossSite.status).toBe(403);
+
+    // 5. DNS-rebinding Host mismatch -> 403 on both /api/open and /
+    const port = handle.server.port;
+    const evilHostApi = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: {
+        Host: `evil.example:${port}`,
+        "Content-Type": "application/json",
+      },
+      body: validBody,
+    });
+    expect(evilHostApi.status).toBe(403);
+
+    const evilHostRoot = await fetch(`${handle.url}/`, {
+      headers: { Host: `evil.example:${port}` },
+    });
+    expect(evilHostRoot.status).toBe(403);
+
+    // 6. Body > 16KB -> 413
+    const oversizedBody = JSON.stringify({
+      ide: "cursor",
+      file: fx.repoFile,
+      padding: "x".repeat(17 * 1024),
+    });
+    const tooLarge = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: oversizedBody,
+    });
+    expect(tooLarge.status).toBe(413);
+    expect((await tooLarge.json()) as OpenFileErrorResponse).toMatchObject({
+      ok: false,
+      code: "INVALID_JSON",
+    });
+
+    expect(spawnIde).toHaveBeenCalledTimes(0);
+
+    // 7. Valid loopback JSON request with same-origin Origin -> 200
+    const okSameOrigin = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        Origin: handle.url,
+        "Sec-Fetch-Site": "same-origin",
+      },
+      body: validBody,
+    });
+    expect(okSameOrigin.status).toBe(200);
+
+    // 8. Valid loopback JSON request with omitted Origin (CLI/curl) -> 200
+    const okNoOrigin = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: validBody,
+    });
+    expect(okNoOrigin.status).toBe(200);
+    expect(spawnIde).toHaveBeenCalledTimes(2);
+  });
+
+  test("rejects uninstalled IDEs (including Xcode CLT stub only) with 400 INVALID_IDE and 0 spawnIde calls", async () => {
+    const fx = createSecurityFixture();
+    const spawnIde = mock((_cmd: string[]) => {});
+    const config: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      repoPath: fx.repoDir,
+      repoExplicit: true,
+      dbPath: "/mock/agy.db",
+      pollIntervalMs: 60_000,
+      sseHeartbeatMs: 60_000,
+      sqliteBusyTimeoutMs: 1000,
+      lookbackHours: 24,
+    };
+
+    // Simulate a Mac with only the /usr/bin/xed CLT stub (no Xcode.app)
+    const cltOnlyFiles = new Set(["/usr/bin/xed", "/usr/local/bin/cursor"]);
+    const handle = createBoardServer(config, {
+      collectors: {
+        agyCollector: {
+          name: "agy",
+          async collect() {
+            return { data: [], health: { ok: true, source: "/mock/agy.db" } };
+          },
+        },
+        gitCollector: {
+          name: "git",
+          async collect() {
+            return {
+              data: { worktrees: [], conflicts: [] },
+              health: { ok: true, source: fx.repoDir },
+            };
+          },
+        },
+      },
+      spawnIde,
+      detectIdes: () =>
+        detectInstalledIdes({
+          env: { PATH: "/usr/local/bin:/usr/bin" },
+          home: "/Users/dev",
+          exists: (p) => cltOnlyFiles.has(p),
+        }),
+    });
+    activeServers.push(handle);
+
+    const resp = await fetch(`${handle.url}/api/open`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ide: "xcode", file: fx.repoFile, line: 1 }),
+    });
+    expect(resp.status).toBe(400);
+    expect((await resp.json()) as OpenFileErrorResponse).toMatchObject({
+      ok: false,
+      code: "INVALID_IDE",
+    });
+    expect(spawnIde).toHaveBeenCalledTimes(0);
   });
 });

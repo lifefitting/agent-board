@@ -41,7 +41,7 @@ export function syncRefZoomUI() {
 
 export function applyRefSvgZoomDimensions() {
   const svg = dom.refGraphScroll ? dom.refGraphScroll.querySelector("svg") : null;
-  if (!svg || !state.lastRefGraphLayout.width || !state.lastRefGraphLayout.height) return;
+  if (!svg || !state.lastRefGraphLayout || !state.lastRefGraphLayout.width || !state.lastRefGraphLayout.height) return;
   const zoom = state.timelineFullscreen ? state.refGraphZoom : 1;
   svg.setAttribute("width", String(Math.round(state.lastRefGraphLayout.width * zoom)));
   svg.setAttribute("height", String(Math.round(state.lastRefGraphLayout.height * zoom)));
@@ -55,8 +55,8 @@ export function setRefGraphZoom(nextZoom) {
 }
 
 export function fitRefGraphZoom() {
-  const lw = state.lastRefGraphLayout.width;
-  const lh = state.lastRefGraphLayout.height;
+  const lw = state.lastRefGraphLayout ? state.lastRefGraphLayout.width : 0;
+  const lh = state.lastRefGraphLayout ? state.lastRefGraphLayout.height : 0;
   if (!lw || !lh) { setRefGraphZoom(1); return; }
   const availW = Math.max(320, ((dom.refGraphScroll && dom.refGraphScroll.clientWidth) || (window.innerWidth || 1200)) - 28);
   const availH = Math.max(220, ((dom.refGraphScroll && dom.refGraphScroll.clientHeight) || ((window.innerHeight || 820) - 120)) - 28);
