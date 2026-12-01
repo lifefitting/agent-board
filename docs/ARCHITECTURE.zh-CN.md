@@ -23,17 +23,17 @@ agent-board 是面向 Antigravity（`agy`）`/swarm` 会话的本地只读看板
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `server.ts` | HTTP 路由、SSE 推送、轮询、`/api/open` 校验、命令行入口 |
+| `server.ts` | HTTP 路由、SSE 推送、轮询、`Host`/`Origin` 与 `/api/open` 校验、命令行入口 |
 | `config.ts` | 命令行参数与环境变量（命令行 > 环境变量 > 默认值） |
 | `types.ts` | 共享类型契约，包括 `BoardSnapshot` |
 | `collectors/agy.ts` | 从 `agy` 的 SQLite 数据库（只读打开）读取 Agent 树 |
 | `collectors/swarm.ts` | 从 swarm brain 文件读取成员、交接关系和消息板事件 |
-| `collectors/git.ts` | 通过 `git` 读取工作树、改动文件和冲突（不加索引锁） |
+| `collectors/git.ts` | 通过 `git` 读取工作树、改动文件和冲突（不加索引锁、10 秒超时） |
 | `collectors/index.ts` | 仓库发现、快照组装、快照哈希 |
 
 仓库是从活跃的 Swarm 中自动发现的，所以看板无需配置。如果目录不是 Git 仓库，则退化为显示最近修改的文件列表。
 
-Antigravity 会根据启动方式把数据库和 brain 文件放在 `~/.gemini/` 下的不同目录：`antigravity`（App 及 2.6.0+ 统一版）、`antigravity-ide`（IDE 模式）或 `antigravity-cli`（独立 CLI）。看板默认读取其中所有存在的目录并合并；同一个会话或 Swarm 出现在多个目录时，保留最新的那份。`--db` / `--brain-dir` 可以把范围限定到单一位置。
+Antigravity 会根据启动方式把数据库和 brain 文件放在 `~/.gemini/` 下的不同目录：`antigravity`（App 及 2.6.0+ 统一版）、`antigravity-ide`（IDE 模式）或 `antigravity-cli`（独立 CLI）。看板默认读取其中所有存在的目录并合并；同一个会话或 Swarm 出现在多个目录时，保留最新的那份。`--db` 会同时将数据库及其默认 `brain/` 目录限定到单一位置，而 `--brain-dir` 仅限定 `brain/` 目录。
 
 ### 按需轮询
 
@@ -53,10 +53,10 @@ Antigravity 会根据启动方式把数据库和 brain 文件放在 `~/.gemini/`
 
 ### 安全
 
-- **只读。** 不向 `agy` 的数据或任何仓库写入。SQLite 以只读方式打开；`git` 以 `GIT_OPTIONAL_LOCKS=0` 运行。
+- **只读。** 不向 `agy` 的数据或任何仓库写入。SQLite 以只读方式打开（仅当已关闭的 WAL 数据库缺少 `-shm` 且 `-wal` 不存在或为空时，才回退到 `?mode=ro&immutable=1`）；`git` 以 `GIT_OPTIONAL_LOCKS=0` 运行，并带有 10 秒超时保护。
 - **不经过 shell。** 所有进程都以参数数组方式启动。
-- **`/api/open` 受限。** IDE 必须在白名单内，文件路径经 `realpath` 解析后必须位于看板已知的仓库或工作树之内。
-- **默认仅本机。** 服务绑定 `127.0.0.1`。请求没有鉴权，也不校验来源，因此不要把端口暴露出去。
+- **`/api/open` 受限。** 要求 `Content-Type: application/json`（请求体上限 16 KB）。IDE 必须在白名单内且经检测已在本机安装；路径禁止包含控制字符或以 `-` 开头；目标文件经 `realpath` 解析后必须指向看板已知仓库或工作树内的现有文件（可选的 `projectRoot` 也必须解析为其中的现有目录）。
+- **默认仅本机，并校验 `Host` 与 `Origin`。** 服务绑定 `127.0.0.1`。所有路由都会校验 `Host` 是否为回环地址或已配置的 `host`（带端口时须匹配监听端口，不匹配返回 `403`）；`/api/*` 还会拒绝 `Sec-Fetch-Site: cross-site`、`Origin: null` 以及跨源或端口不匹配的 `Origin`（省略 `Origin` 的 CLI/curl 请求仍放行）。HTTP 请求没有鉴权，因此不要把端口暴露出去。
 
 ## 前端（`src/ui/`）
 
@@ -66,10 +66,10 @@ Antigravity 会根据启动方式把数据库和 brain 文件放在 `~/.gemini/`
 | :--- | :--- | :--- |
 | `core/` | 状态、DOM 引用、选择器、格式化、本地存储 | `core`、`i18n` |
 | `i18n/` | 中英文文案、`t()` | `core`、`i18n` |
-| `components/` | 公共组件：全屏按钮、折叠按钮、提示条、成员按钮、图标、`el()` | 以上两层 |
+| `components/` | 公共组件：全屏按钮、折叠按钮、提示条、成员按钮、图标、`el()` | `components`、`core`、`i18n` |
 | `layout/` | 全屏、面板折叠、拖拽调整大小、缩放 | `app` 以下各层 |
 | `features/` | 每个界面区域一个模块：协作流图、时间线、节点树、冲突雷达、工作树等 | `app` 以下各层 |
-| `app/` | 事件绑定、SSE 连接、语言切换 | 全部 |
+| `app/` | 事件绑定、SSE 连接、语言切换 | 除 `main.js` 外的全部 |
 | `main.js` | 启动流程 | 全部 |
 
 **渲染模型。** 一个 `state` 对象保存最新快照和界面选项。每个功能模块提供一个渲染函数，根据 `state` 重建自己负责的区域。新快照或用户操作会更新 `state`，再调用受影响的渲染函数。
@@ -85,7 +85,7 @@ Antigravity 会根据启动方式把数据库和 brain 文件放在 `~/.gemini/`
 | 范围 | 覆盖内容 |
 | :--- | :--- |
 | `*.collector.test.ts` | 解析器和采集器，使用真实的 SQLite 文件和真实的 Git 仓库 |
-| `security.open.test.ts` | IDE 检测，以及 `/api/open` 的每一条规则 |
+| `security.open.test.ts` | IDE 检测、`Host`/`Origin` 校验，以及 `/api/open` 的每一条规则 |
 | `snapshot.config.test.ts` | 快照哈希、配置、SSE 推送 |
 | `ui.server.test.ts` | `/ui/*` 路由、按需轮询，以及真实程序对前端资源的提供 |
 | `ui/*.test.js` | 前端本身 |

@@ -23,17 +23,17 @@ agent-board is a local, read-only dashboard for Antigravity (`agy`) `/swarm` ses
 
 | File | Role |
 | :--- | :--- |
-| `server.ts` | HTTP routes, SSE stream, polling, `/api/open` validation, CLI entry point |
+| `server.ts` | HTTP routes, SSE stream, polling, `Host`/`Origin` & `/api/open` validation, CLI entry point |
 | `config.ts` | CLI flags and environment variables (CLI > env > defaults) |
 | `types.ts` | Shared contracts, including `BoardSnapshot` |
 | `collectors/agy.ts` | Agent tree from the `agy` SQLite database (opened read-only) |
 | `collectors/swarm.ts` | Swarm members, handoff edges, and board events from the swarm brain files |
-| `collectors/git.ts` | Worktrees, changed files, and conflicts via `git` (no index locks) |
+| `collectors/git.ts` | Worktrees, changed files, and conflicts via `git` (no index locks, 10 s timeout) |
 | `collectors/index.ts` | Repo discovery, snapshot assembly, snapshot hash |
 
 Repositories are discovered from the active swarms, so the board needs no configuration. A directory that is not a Git repository falls back to a list of recently changed files.
 
-Antigravity keeps its database and brain files under a different `~/.gemini/` directory depending on how it was launched: `antigravity` (App and unified 2.6.0+), `antigravity-ide` (IDE mode), or `antigravity-cli` (standalone CLI). By default the board reads every one that exists and merges them; a conversation or swarm found in more than one keeps its most recent copy. `--db` / `--brain-dir` narrow this to a single location.
+Antigravity keeps its database and brain files under a different `~/.gemini/` directory depending on how it was launched: `antigravity` (App and unified 2.6.0+), `antigravity-ide` (IDE mode), or `antigravity-cli` (standalone CLI). By default the board reads every one that exists and merges them; a conversation or swarm found in more than one keeps its most recent copy. `--db` narrows both the DB and its default `brain/` directory to a single location, while `--brain-dir` narrows only the `brain/` directory.
 
 ### Polling is demand-driven
 
@@ -53,10 +53,10 @@ The server collects once at startup. After that the poll timer runs **only while
 
 ### Safety
 
-- **Read-only.** Nothing is written to `agy` data or to any repository. SQLite is opened read-only; `git` runs with `GIT_OPTIONAL_LOCKS=0`.
+- **Read-only.** Nothing is written to `agy` data or to any repository. SQLite is opened read-only (falling back to `?mode=ro&immutable=1` only when a closed WAL database has no `-shm` and an absent or empty `-wal`); `git` runs with `GIT_OPTIONAL_LOCKS=0` and a 10 s command timeout.
 - **No shell.** Every process is started from an argv array.
-- **`/api/open` is constrained.** The IDE must be on an allow-list, and the file must resolve (after `realpath`) inside a repository or worktree the board already knows.
-- **Local by default.** The server binds to `127.0.0.1`. Requests are not authenticated and their origin is not checked, so do not expose the port.
+- **`/api/open` is constrained.** Requires `Content-Type: application/json` (16 KB body limit). The IDE must be on an allow-list and detected as installed on this machine, paths reject control characters and a leading `-`, and the target file must resolve after `realpath` to an existing file inside a repository or worktree the board already knows (as must any optional `projectRoot` directory).
+- **Local by default, with `Host` and `Origin` checks.** The server binds to `127.0.0.1`. Every route validates `Host` against loopback or the configured `host` (and the bound port when present, returning `403` on mismatch), and `/api/*` also rejects `Sec-Fetch-Site: cross-site`, `Origin: null`, and cross-origin or port-mismatched `Origin` headers (while allowing omitted `Origin` for CLI/curl). HTTP requests are unauthenticated, so do not expose the port.
 
 ## Frontend (`src/ui/`)
 
@@ -66,10 +66,10 @@ Plain ES modules and CSS, with no framework, build step, or third-party code. `i
 | :--- | :--- | :--- |
 | `core/` | State, DOM references, selectors, formatting, storage | `core`, `i18n` |
 | `i18n/` | English and Chinese messages, `t()` | `core`, `i18n` |
-| `components/` | Reusable widgets: fullscreen button, panel toggle, toast, actor button, icons, `el()` | the two above |
+| `components/` | Reusable widgets: fullscreen button, panel toggle, toast, actor button, icons, `el()` | `components`, `core`, `i18n` |
 | `layout/` | Fullscreen, collapsible panels, resizing, zoom | everything below `app` |
 | `features/` | One module per screen area: workflow graph, timeline, agent tree, conflict radar, worktrees, … | everything below `app` |
-| `app/` | Event wiring, SSE connection, language switching | everything |
+| `app/` | Event wiring, SSE connection, language switching | everything except `main.js` |
 | `main.js` | Boot sequence | everything |
 
 **Rendering model.** A single `state` object holds the latest snapshot and the UI choices. Each feature exposes a render function that rebuilds its area from `state`. A new snapshot or a user action updates `state` and calls the affected render functions.
@@ -85,7 +85,7 @@ Plain ES modules and CSS, with no framework, build step, or third-party code. `i
 | Area | What is covered |
 | :--- | :--- |
 | `*.collector.test.ts` | Parsers and collectors, against real SQLite files and real Git repositories |
-| `security.open.test.ts` | IDE detection and every `/api/open` rule |
+| `security.open.test.ts` | IDE detection, `Host`/`Origin` checks, and every `/api/open` rule |
 | `snapshot.config.test.ts` | Snapshot hashing, configuration, SSE push |
 | `ui.server.test.ts` | `/ui/*` routes, demand-driven polling, and the real program serving the frontend |
 | `ui/*.test.js` | The frontend itself |
